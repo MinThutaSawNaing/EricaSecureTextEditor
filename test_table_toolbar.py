@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
+from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtGui import QColor, QFont, QKeyEvent, QTextCharFormat, QTextCursor
 from PyQt6.QtWidgets import QCheckBox, QComboBox, QDialog, QLabel, QMenu, QSpinBox
 
 import erica_secure_text_editor as appmod
@@ -330,6 +331,79 @@ class TableToolbarTests(unittest.TestCase):
         with patch.object(QMenu, "exec", capture):
             self.toolbar.show_context_menu(self.editor, point)
         self.assertNotIn("Row", seen)
+
+    def test_table_borders_are_non_collapsed_and_survive_html_roundtrip(self):
+        table = self.toolbar.insert_table(2, 2, "Plain", False)
+        fmt = table.format()
+        self.assertFalse(fmt.borderCollapse())
+        self.assertEqual(fmt.border(), 1.0)
+        self.assertEqual(fmt.borderBrush().color(), QColor("#6c757d"))
+        html = self.editor.toHtml()
+        self.editor.setHtml(html)
+        reloaded = self.editor.document().rootFrame().childFrames()[0]
+        self.assertFalse(reloaded.format().borderCollapse())
+        self.assertEqual(reloaded.format().borderBrush().color(), QColor("#6c757d"))
+
+    def test_legacy_border_collapse_table_gets_visible_borders_on_load(self):
+        legacy_html = (
+            '<table border="1" style="border-style:solid; border-collapse:collapse;" '
+            'width="100%" cellspacing="0" cellpadding="6">'
+            '<tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>'
+        )
+        self.window.add_new_tab(content=legacy_html, content_is_html=True)
+        editor = self.window.current_editor
+        table = editor.document().rootFrame().childFrames()[0]
+        self.assertFalse(table.format().borderCollapse())
+        self.assertNotEqual(table.format().borderBrush().style(), Qt.BrushStyle.NoBrush)
+        self.assertTrue(table.format().borderBrush().color().isValid())
+        self.assertFalse(editor.document().isModified())
+
+    def test_tab_and_shift_tab_navigate_cells_and_append_row_at_end(self):
+        table = self.toolbar.insert_table(2, 2)
+        self.assertEqual((table.cellAt(self.editor.textCursor()).row(),
+                          table.cellAt(self.editor.textCursor()).column()), (0, 0))
+        tab = lambda: QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Tab, Qt.KeyboardModifier.NoModifier, "\t")
+        backtab = lambda: QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Backtab, Qt.KeyboardModifier.ShiftModifier)
+        ctrl_tab = lambda: QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Tab, Qt.KeyboardModifier.ControlModifier, "\t")
+
+        self.app.sendEvent(self.editor, tab())
+        c = table.cellAt(self.editor.textCursor())
+        self.assertEqual((c.row(), c.column()), (0, 1))
+
+        self.app.sendEvent(self.editor, tab())
+        c = table.cellAt(self.editor.textCursor())
+        self.assertEqual((c.row(), c.column()), (1, 0))
+
+        self.app.sendEvent(self.editor, backtab())
+        c = table.cellAt(self.editor.textCursor())
+        self.assertEqual((c.row(), c.column()), (0, 1))
+
+        self.app.sendEvent(self.editor, tab())
+        self.app.sendEvent(self.editor, tab())
+        c = table.cellAt(self.editor.textCursor())
+        self.assertEqual((c.row(), c.column()), (1, 1))
+
+        # Tab at the last cell appends a new row and moves to (2, 0).
+        self.app.sendEvent(self.editor, tab())
+        self.assertEqual(table.rows(), 3)
+        c = table.cellAt(self.editor.textCursor())
+        self.assertEqual((c.row(), c.column()), (2, 0))
+
+        # Ctrl+Tab inserts a literal tab character inside the current cell.
+        self.app.sendEvent(self.editor, ctrl_tab())
+        self.assertEqual(table.cellAt(2, 0).firstCursorPosition().block().text(), "\t")
+
+    def test_insert_row_below_and_column_right_respect_merged_spans(self):
+        table = self.toolbar.insert_table(3, 3)
+        self.editor.setTextCursor(table.cellAt(0, 0).firstCursorPosition())
+        self.toolbar.select("Column")
+        # Merge rows 0..2 in column 0
+        self.window.merge_selected_table_cells()
+        self.assertEqual(table.cellAt(0, 0).rowSpan(), 3)
+        self.editor.setTextCursor(table.cellAt(0, 0).firstCursorPosition())
+        self.window.insert_table_row_below()
+        self.assertEqual(table.rows(), 4)
+        self.assertEqual(table.cellAt(0, 0).rowSpan(), 3)
 
 
 if __name__ == "__main__":

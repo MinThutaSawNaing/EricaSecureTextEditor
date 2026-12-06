@@ -2,11 +2,21 @@
 import sys, os, json, secrets, re, hmac, ctypes, base64, subprocess
 import hashlib
 import threading
-from erica_storage import atomic_write, validate_encrypted
+from erica_storage import (
+    CryptoIntegrityError,
+    atomic_write,
+    decrypt_password_bytes,
+    derive_key_native,
+    encrypt_password_bytes,
+    hmac_sha256_native,
+    password_strength,
+    sha256_native,
+    validate_encrypted,
+)
 from erica_wordcount import DocumentWordCounter
 from erica_tasks import run_background_task
 from erica_formatting import FontToolbar
-from erica_tables import TableToolbar
+from erica_tables import TableToolbar, ensure_visible_table_borders
 import erica_organization as organization
 from erica_organization_ui import OrganizationTokenDialog
 from PyQt6.QtWidgets import (
@@ -222,22 +232,12 @@ def get_crypto():
 
 
 
-# Cryptography Functions
+# Cryptography Functions (Rust-backed native implementation)
 def derive_key(password: str, salt: bytes) -> bytes:
-    crypto = get_crypto()
-    kdf = crypto["PBKDF2HMAC"](
-        algorithm=crypto["hashes"].SHA256(), length=32, salt=salt,
-        iterations=100_000, backend=crypto["default_backend"]()
-    )
-    return kdf.derive(password.encode())
+    return derive_key_native(password, salt)
 
 def compute_hmac(key: bytes, data: bytes) -> bytes:
-    crypto = get_crypto()
-    signer = crypto["crypto_hmac"].HMAC(
-        key, crypto["hashes"].SHA256(), backend=crypto["default_backend"]()
-    )
-    signer.update(data)
-    return signer.finalize()
+    return hmac_sha256_native(key, data)
 
 def encrypt_text(plain: str, password: str) -> bytes:
     return encrypt_bytes(plain.encode(), password)
@@ -246,42 +246,14 @@ def decrypt_text(data: bytes, password: str) -> str:
     return decrypt_bytes(data, password).decode()
 
 def encrypt_bytes(raw: bytes, password: str) -> bytes:
-    crypto = get_crypto()
-    salt = secrets.token_bytes(16)
-    iv = secrets.token_bytes(16)
-    key = derive_key(password, salt)
-    padder = crypto["padding"].PKCS7(128).padder()
-    padded = padder.update(raw) + padder.finalize()
-    cipher = crypto["Cipher"](
-        crypto["algorithms"].AES(key),
-        crypto["modes"].CBC(iv),
-        backend=crypto["default_backend"](),
-    )
-    encryptor = cipher.encryptor()
-    encrypted = encryptor.update(padded) + encryptor.finalize()
-    full_data = salt + iv + encrypted
-    tag = compute_hmac(key, full_data)
-    return full_data + tag
+    return encrypt_password_bytes(raw, password)
 
 def decrypt_bytes(data: bytes, password: str) -> bytes:
     validate_encrypted(data)
-    crypto = get_crypto()
-    salt, iv = data[:16], data[16:32]
-    tag = data[-32:]
-    encrypted = data[32:-32]
-    key = derive_key(password, salt)
-    expected_tag = compute_hmac(key, salt + iv + encrypted)
-    if not hmac.compare_digest(tag, expected_tag):
-        raise IntegrityError("Integrity check failed.")
-    cipher = crypto["Cipher"](
-        crypto["algorithms"].AES(key),
-        crypto["modes"].CBC(iv),
-        backend=crypto["default_backend"](),
-    )
-    decryptor = cipher.decryptor()
-    padded = decryptor.update(encrypted) + decryptor.finalize()
-    unpadder = crypto["padding"].PKCS7(128).unpadder()
-    return unpadder.update(padded) + unpadder.finalize()
+    try:
+        return decrypt_password_bytes(data, password)
+    except CryptoIntegrityError as exc:
+        raise IntegrityError("Integrity check failed.") from exc
 
 def write_encrypted_document(path, html, password):
     if isinstance(password, tuple):
@@ -463,13 +435,7 @@ def get_recovery_key():
     return recovery_key
 
 def check_password_strength(password):
-    length = len(password) >= 8
-    lower = re.search(r"[a-z]", password)
-    upper = re.search(r"[A-Z]", password)
-    digit = re.search(r"\d", password)
-    special = re.search(r"[!@#$%^&*(),.?\":{}|<>]", password)
-    score = sum([bool(x) for x in [length, lower, upper, digit, special]])
-    return score * 20
+    return password_strength(password)
 
 class IntegrityError(Exception):
     pass
@@ -573,6 +539,57 @@ class ClickableTextBrowser(QTextBrowser):
             self.setCursor(Qt.CursorShape.IBeamCursor)
         # Pass the event to the base class for default mouse move handling
         super().mouseMoveEvent(event)
+
+    @staticmethod
+    def _table_cells_in_order(table):
+        cells = []
+        seen = set()
+        for row in range(table.rows()):
+            for col in range(table.columns()):
+                cell = table.cellAt(row, col)
+                key = (cell.row(), cell.column())
+                if key not in seen:
+                    seen.add(key)
+                    cells.append(cell)
+        return cells
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        modifiers = event.modifiers()
+        if not self.isReadOnly() and key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+            cursor = self.textCursor()
+            table = cursor.currentTable()
+            if table is not None:
+                if modifiers == Qt.KeyboardModifier.ControlModifier:
+                    cursor.insertText("\t")
+                    self.setTextCursor(cursor)
+                    event.accept()
+                    return
+                backward = (
+                    key == Qt.Key.Key_Backtab
+                    or bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+                )
+                cells = self._table_cells_in_order(table)
+                current = table.cellAt(cursor)
+                current_key = (current.row(), current.column())
+                index = next(
+                    (i for i, cell in enumerate(cells) if (cell.row(), cell.column()) == current_key),
+                    0,
+                )
+                if backward:
+                    if index > 0:
+                        self.setTextCursor(cells[index - 1].firstCursorPosition())
+                else:
+                    if index + 1 < len(cells):
+                        self.setTextCursor(cells[index + 1].firstCursorPosition())
+                    else:
+                        table.appendRows(1)
+                        self.setTextCursor(table.cellAt(table.rows() - 1, 0).firstCursorPosition())
+                        self.document().setModified(True)
+                self.ensureCursorVisible()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
 
 
@@ -768,6 +785,8 @@ class MainWindow(QMainWindow):
             table_format = QTextTableFormat()
             table_format.setBorder(1)
             table_format.setBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+            table_format.setBorderCollapse(False)
+            table_format.setBorderBrush(QBrush(QColor("#6c757d")))
             table_format.setCellPadding(6)
             table_format.setCellSpacing(0)
             table_format.setWidth(QTextLength(QTextLength.Type.PercentageLength, 100))
@@ -824,7 +843,7 @@ class MainWindow(QMainWindow):
         table, cell = self.get_current_table()
         if table is None:
             return
-        table.insertRows(cell.row() + 1, 1)
+        table.insertRows(cell.row() + cell.rowSpan(), 1)
         self.current_editor.document().setModified(True)
 
     def delete_table_row(self):
@@ -856,7 +875,7 @@ class MainWindow(QMainWindow):
             return
         cursor = self.current_editor.textCursor()
         cursor.beginEditBlock()
-        table.insertColumns(cell.column() + 1, 1)
+        table.insertColumns(cell.column() + cell.columnSpan(), 1)
         self._balance_table_columns(table)
         cursor.endEditBlock()
         self.current_editor.document().setModified(True)
@@ -1150,7 +1169,9 @@ class MainWindow(QMainWindow):
         editor.textChanged.connect(self.update_status)
         editor.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         editor.customContextMenuRequested.connect(
-            lambda point, editor=editor: self.table_toolbar.show_context_menu(editor, point)
+            lambda point, editor=editor: self.table_toolbar.show_context_menu(
+                editor, editor.viewport().mapFrom(editor, point)
+            )
         )
         
         return editor
@@ -1190,6 +1211,7 @@ class MainWindow(QMainWindow):
         #    may also contain angle brackets and should not be treated as markup.
         if content_is_html:
             editor.setHtml(content)
+            ensure_visible_table_borders(editor.document())
         else:
             editor.setPlainText(content)
             
@@ -1430,7 +1452,7 @@ class MainWindow(QMainWindow):
         if not payload["documents"]:
             return
         snapshot = json.dumps(payload).encode("utf-8")
-        digest = hashlib.sha256(snapshot).digest()
+        digest = sha256_native(snapshot)
         if digest == self._recovery_saved_digest and os.path.exists(RECOVERY_FILE):
             self._recovery_saved_signature = signature
             return
@@ -1716,6 +1738,7 @@ class MainWindow(QMainWindow):
             if (self.current_editor and not self.current_file_path 
                     and not self.current_editor.toPlainText()):
                 self.current_editor.setHtml(text)
+                ensure_visible_table_borders(self.current_editor.document())
                 self.set_current_file_path(path)
                 self.open_documents[self.tabs.currentIndex()]['protection_mode'] = protection_mode
                 self.current_editor.document().setModified(False)

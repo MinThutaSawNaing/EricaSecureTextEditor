@@ -1,7 +1,7 @@
 """Native table controls, independent of MainWindow's legacy table commands."""
 from contextlib import contextmanager
 
-from PyQt6.QtGui import QAction, QBrush, QColor, QFont, QTextCursor, QTextFormat, QTextLength, QTextTableFormat
+from PyQt6.QtGui import QAction, QBrush, QColor, QFont, QTextCursor, QTextFormat, QTextLength, QTextTable, QTextTableFormat
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QLabel, QMenu, QSpinBox, QToolBar, QToolButton,
@@ -9,7 +9,33 @@ from PyQt6.QtWidgets import (
 
 
 STYLES = ("Plain", "Blue header", "Banded rows")
+DEFAULT_TABLE_BORDER_COLOR = "#6c757d"
 _STYLE_ORIGINAL = QTextFormat.Property.UserProperty + 831
+
+
+def ensure_visible_table_borders(document):
+    """Ensure legacy border-collapse tables without cell borders render gridlines in Qt6."""
+    if document is None:
+        return
+    for frame in document.rootFrame().childFrames():
+        if not isinstance(frame, QTextTable):
+            continue
+        fmt = frame.format()
+        if fmt.border() > 0 and fmt.borderCollapse():
+            has_cell_border = False
+            for row in range(frame.rows()):
+                for col in range(frame.columns()):
+                    cf = frame.cellAt(row, col).format().toTableCellFormat()
+                    if max(cf.topBorder(), cf.bottomBorder(), cf.leftBorder(), cf.rightBorder()) > 0:
+                        has_cell_border = True
+                        break
+                if has_cell_border:
+                    break
+            if not has_cell_border:
+                fmt.setBorderCollapse(False)
+                if not fmt.hasProperty(QTextFormat.Property.FrameBorderBrush):
+                    fmt.setBorderBrush(QBrush(QColor(DEFAULT_TABLE_BORDER_COLOR)))
+                frame.setFormat(fmt)
 
 
 def _restore(fmt):
@@ -239,6 +265,8 @@ class TableToolbar(QToolBar):
             fmt = QTextTableFormat()
             fmt.setBorder(1)
             fmt.setBorderStyle(QTextTableFormat.BorderStyle.BorderStyle_Solid)
+            fmt.setBorderCollapse(False)
+            fmt.setBorderBrush(QBrush(QColor(DEFAULT_TABLE_BORDER_COLOR)))
             fmt.setCellPadding(6)
             fmt.setCellSpacing(0)
             fmt.setWidth(QTextLength(QTextLength.Type.PercentageLength, 100))
@@ -249,6 +277,7 @@ class TableToolbar(QToolBar):
         finally:
             cursor.endEditBlock()
         editor.setTextCursor(table.cellAt(0, 0).firstCursorPosition())
+        editor.ensureCursorVisible()
         self._finish()
         return table
 
@@ -335,7 +364,14 @@ class TableToolbar(QToolBar):
         if table is not None:
             with self._edit():
                 fmt = table.format()
-                fmt.setBorder(max(0, min(5, border)))
+                clamped_border = max(0, min(5, border))
+                fmt.setBorder(clamped_border)
+                fmt.setBorderCollapse(False)
+                if clamped_border > 0:
+                    if fmt.borderStyle() == QTextTableFormat.BorderStyle.BorderStyle_None:
+                        fmt.setBorderStyle(QTextTableFormat.BorderStyle.BorderStyle_Solid)
+                    if not fmt.hasProperty(QTextFormat.Property.FrameBorderBrush):
+                        fmt.setBorderBrush(QBrush(QColor(DEFAULT_TABLE_BORDER_COLOR)))
                 fmt.setCellPadding(max(0, min(20, padding)))
                 fmt.setWidth(QTextLength(QTextLength.Type.PercentageLength, max(20, min(100, width))))
                 fmt.setHeaderRowCount(int(bool(header)))

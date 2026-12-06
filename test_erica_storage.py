@@ -21,6 +21,35 @@ class StorageTests(unittest.TestCase):
 
     def test_native_backend_is_loaded(self):
         self.assertEqual(erica_storage.backend_version(), 1)
+        self.assertEqual(erica_storage.crypto_backend_version(), 1)
+
+    def test_native_password_crypto_and_hashing(self):
+        self.assertEqual(
+            erica_storage.sha256_native(b"abc").hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        key = erica_storage.derive_key_native("Passw0rd!", b"0123456789abcdef")
+        self.assertEqual(len(key), 32)
+        tag = erica_storage.hmac_sha256_native(key, b"payload")
+        self.assertEqual(len(tag), 32)
+        for payload in (b"", b"a", b"0123456789abcdef", b"table data " * 500):
+            encrypted = erica_storage.encrypt_password_bytes(payload, "Passw0rd!")
+            self.assertEqual(erica_storage.decrypt_password_bytes(encrypted, "Passw0rd!"), payload)
+        tampered = encrypted[:-1] + bytes([encrypted[-1] ^ 1])
+        with self.assertRaises(erica_storage.CryptoIntegrityError):
+            erica_storage.decrypt_password_bytes(tampered, "Passw0rd!")
+        with self.assertRaises(erica_storage.CryptoIntegrityError):
+            erica_storage.decrypt_password_bytes(encrypted, "WrongPass!")
+        with self.assertRaises(ValueError):
+            erica_storage.decrypt_password_bytes(b"short", "Passw0rd!")
+
+    def test_native_password_strength(self):
+        self.assertEqual(erica_storage.password_strength(""), 0)
+        self.assertEqual(erica_storage.password_strength("abc"), 20)
+        self.assertEqual(erica_storage.password_strength("abcdefgh"), 40)
+        self.assertEqual(erica_storage.password_strength("Abcdefgh"), 60)
+        self.assertEqual(erica_storage.password_strength("Abcdefg1"), 80)
+        self.assertEqual(erica_storage.password_strength("Abcdefg1!"), 100)
 
     def test_unicode_path_create_and_replace_read_only(self):
         path = self.root / "notes-မြန်မာ-🔒.erica"

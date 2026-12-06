@@ -4,6 +4,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+mod crypto;
 mod organization;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
