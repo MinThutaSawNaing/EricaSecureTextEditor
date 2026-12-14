@@ -34,12 +34,22 @@ class RichTextEditorController {
     }
 
     internal fun detach() {
+        val view = webView
         webView = null
         isReady = false
         pendingScripts.clear()
         loadedTabId = null
         loadedGeneration = -1
         loadedReadOnly = null
+        if (view != null) {
+            runCatching {
+                view.stopLoading()
+                view.removeJavascriptInterface("EricaBridge")
+                view.loadUrl("about:blank")
+                view.clearHistory()
+                view.destroy()
+            }
+        }
     }
 
     internal fun markReady() {
@@ -65,7 +75,7 @@ class RichTextEditorController {
             loadedTabId = tabId
             loadedGeneration = generation
             loadedReadOnly = isReadOnly
-            val safeBody = HtmlCodec.sanitizeForEditor(rawHtml)
+            val safeBody = if (rawHtml.isEmpty()) "" else HtmlCodec.sanitizeForEditor(rawHtml)
             runJs(
                 "window.EricaEditor && window.EricaEditor.loadDocument(" +
                     "${JSONObject.quote(tabId)}, ${JSONObject.quote(safeBody)}, $isReadOnly);"
@@ -85,8 +95,21 @@ class RichTextEditorController {
         runJs("window.EricaEditor && window.EricaEditor.setZoomPercent($percent);")
     }
 
-    fun flushDocument() {
-        runJs("window.EricaEditor && window.EricaEditor.flushDocument();")
+    /**
+     * Deterministically flushes any debounced keystrokes from WebView JS to Kotlin before
+     * running [onFlushed] (used before Save, Save As, Tab Switch, and Exit).
+     */
+    fun flushDocument(onFlushed: (() -> Unit)? = null) {
+        val view = webView
+        if (view != null && isReady) {
+            view.evaluateJavascript("window.EricaEditor && window.EricaEditor.flushDocument();") {
+                if (onFlushed != null) {
+                    view.post { onFlushed() }
+                }
+            }
+        } else {
+            onFlushed?.invoke()
+        }
     }
 
     fun undo() = runJs("window.EricaEditor && window.EricaEditor.undo();")
@@ -181,7 +204,7 @@ fun RichTextEditorView(
     isReadOnly: Boolean,
     isDarkTheme: Boolean,
     zoomPercent: Int,
-    onDocumentChanged: (tabId: String, bodyHtml: String, plainText: String, line: Int, col: Int, isDirty: Boolean) -> Unit,
+    onDocumentChanged: (tabId: String, bodyHtml: String, line: Int, col: Int, isDirty: Boolean) -> Unit,
     onFormatStateChanged: (EditorFormatState, line: Int, col: Int) -> Unit,
     onLinkClicked: (String) -> Unit,
     onSecureCopyPayload: (plain: String, html: String, message: String) -> Unit,
@@ -280,13 +303,12 @@ fun RichTextEditorView(
                         fun onDocumentChanged(
                             changedTabId: String,
                             bodyHtml: String,
-                            plainText: String,
                             line: Int,
                             col: Int,
                             isDirty: Boolean
                         ) {
                             mainHandler.post {
-                                callbacks.onDocChanged(changedTabId, bodyHtml, plainText, line, col, isDirty)
+                                callbacks.onDocChanged(changedTabId, bodyHtml, line, col, isDirty)
                             }
                         }
 
@@ -294,12 +316,12 @@ fun RichTextEditorView(
                         fun onDocumentFlushed(
                             changedTabId: String,
                             bodyHtml: String,
-                            plainText: String,
                             line: Int,
-                            col: Int
+                            col: Int,
+                            isDirty: Boolean
                         ) {
                             mainHandler.post {
-                                callbacks.onDocChanged(changedTabId, bodyHtml, plainText, line, col, false)
+                                callbacks.onDocChanged(changedTabId, bodyHtml, line, col, isDirty)
                             }
                         }
 

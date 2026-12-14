@@ -13,7 +13,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.erica.secureeditor.model.HtmlCodec
 import com.erica.secureeditor.ui.AboutEricaDialog
@@ -32,6 +31,7 @@ import com.erica.secureeditor.ui.theme.EricaTheme
 
 class MainActivity : ComponentActivity() {
     private val viewModel: EricaViewModel by viewModels()
+    private val editorController = RichTextEditorController()
 
     private var pendingImageSourceUri: Uri? = null
 
@@ -110,7 +110,6 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
-            val editorController = remember { RichTextEditorController() }
 
             LaunchedEffect(state.isDarkTheme) {
                 if (state.isDarkTheme) {
@@ -151,6 +150,7 @@ class MainActivity : ComponentActivity() {
             EricaTheme(darkTheme = state.isDarkTheme) {
                 EditorScreen(
                     state = state,
+                    remainingLockSecondsFlow = viewModel.remainingLockSeconds,
                     editorController = editorController,
                     onDocumentChanged = viewModel::onEditorDocumentChanged,
                     onFormatStateChanged = viewModel::onFormatStateChanged,
@@ -178,9 +178,15 @@ class MainActivity : ComponentActivity() {
                         viewModel.markActiveTabClearedAfterSecureClear()
                     },
                     onInfoMessage = viewModel::showInfoDialog,
-                    onNewTab = viewModel::newTab,
-                    onSelectTab = viewModel::selectTab,
-                    onCloseTab = viewModel::requestCloseTab,
+                    onNewTab = {
+                        editorController.flushDocument { viewModel.newTab() }
+                    },
+                    onSelectTab = { idx ->
+                        editorController.flushDocument { viewModel.selectTab(idx) }
+                    },
+                    onCloseTab = { idx ->
+                        editorController.flushDocument { viewModel.requestCloseTab(idx) }
+                    },
                     onOpenDocument = {
                         openDocumentLauncher.launch(arrayOf("*/*"))
                     },
@@ -189,18 +195,22 @@ class MainActivity : ComponentActivity() {
                     },
                     onReopenLastSession = viewModel::reopenLastSession,
                     onSaveDocument = {
-                        editorController.flushDocument()
-                        if (state.activeTab.uri != null) {
-                            viewModel.onSaveCurrentTabToExistingUri()
-                        } else {
-                            val suggested = viewModel.suggestEricaFilename(state.activeTab.title)
-                            createDocumentLauncher.launch(suggested)
+                        editorController.flushDocument {
+                            val active = viewModel.uiState.value.activeTab
+                            if (active.uri != null) {
+                                viewModel.onSaveCurrentTabToExistingUri()
+                            } else {
+                                val suggested = viewModel.suggestEricaFilename(active.title)
+                                createDocumentLauncher.launch(suggested)
+                            }
                         }
                     },
                     onSaveAsDocument = {
-                        editorController.flushDocument()
-                        val suggested = viewModel.suggestEricaFilename(state.activeTab.title)
-                        createDocumentLauncher.launch(suggested)
+                        editorController.flushDocument {
+                            val active = viewModel.uiState.value.activeTab
+                            val suggested = viewModel.suggestEricaFilename(active.title)
+                            createDocumentLauncher.launch(suggested)
+                        }
                     },
                     onEncryptImage = {
                         pickImageToEncryptLauncher.launch(arrayOf("image/*"))
@@ -211,8 +221,10 @@ class MainActivity : ComponentActivity() {
                     onLockFile = viewModel::requestLockActiveFile,
                     onUnlockFile = viewModel::requestUnlockActiveFile,
                     onExitApp = {
-                        viewModel.onAppBackgrounded()
-                        finishAndRemoveTask()
+                        editorController.flushDocument {
+                            viewModel.onAppBackgrounded()
+                            finishAndRemoveTask()
+                        }
                     },
                     onSetNewFileMode = viewModel::setNewFileMode,
                     onConfigureOrgTokens = viewModel::requestConfigureOrganizationTokens,
@@ -334,7 +346,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        viewModel.onAppBackgrounded()
+        editorController.flushDocument {
+            viewModel.onAppBackgrounded()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

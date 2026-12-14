@@ -1,6 +1,7 @@
 package com.erica.secureeditor.model
 
 import android.net.Uri
+import androidx.compose.runtime.Immutable
 import java.util.UUID
 
 enum class ProtectionMode(val label: String, val shortLabel: String) {
@@ -8,11 +9,12 @@ enum class ProtectionMode(val label: String, val shortLabel: String) {
     ORGANIZATION("Organization Token Mode", "Organization")
 }
 
+@Immutable
 data class EditorTab(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "Untitled",
     val html: String = "",
-    val plainText: String = "",
+    val hasContent: Boolean = false,
     val uri: Uri? = null,
     val protectionMode: ProtectionMode? = null,
     val isDirty: Boolean = false,
@@ -23,6 +25,7 @@ data class EditorTab(
     val loadGeneration: Int = 0
 )
 
+@Immutable
 data class EditorFormatState(
     val bold: Boolean = false,
     val italic: Boolean = false,
@@ -54,11 +57,13 @@ data class EditorFormatState(
         }
 }
 
+@Immutable
 data class RecentFileEntry(
     val uriString: String,
     val displayName: String
 )
 
+@Immutable
 data class RecoveryTabSnapshot(
     val title: String,
     val html: String,

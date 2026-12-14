@@ -1,7 +1,6 @@
 package com.erica.secureeditor.crypto
 
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 
 class CryptoIntegrityException(message: String) : Exception(message)
@@ -18,8 +17,14 @@ data class EncryptedImagePayload(
     val imageBytes: ByteArray
 )
 
+data class OpenedNativeDocument(
+    val sanitizedBodyHtml: String,
+    val wordCount: Int,
+    val hasContent: Boolean
+)
+
 /**
- * High-level Kotlin wrapper around Erica's Rust cryptographic and organization engine.
+ * Thin zero-copy Kotlin wrapper around Erica's Rust cryptographic, HTML, image, and I/O engine.
  * Guarantees wire-level compatibility with Windows `.erica`, `.enc`, and `.eimg` files.
  */
 object EricaCrypto {
@@ -27,19 +32,19 @@ object EricaCrypto {
     private const val OP_CHECK_VALUE = 2
     private const val OP_VALIDATE_CHECKS = 3
     private const val OP_GENERATE_TOKENS = 4
-    private const val OP_IS_ORG_DATA = 5
-    private const val OP_ORG_ENCRYPT = 6
-    private const val OP_ORG_DECRYPT = 7
+
+    const val MODE_PASSWORD = 0
+    const val MODE_ORGANIZATION = 1
 
     private val IMAGE_MAGIC = "ERICAIMG1".toByteArray(StandardCharsets.US_ASCII)
 
     fun encryptPasswordBytes(plain: ByteArray, password: String): ByteArray {
         val pwBytes = password.toByteArray(StandardCharsets.UTF_8)
+        val status = IntArray(1)
         return try {
-            unwrapResponse(
-                EricaNativeBridge.nativePasswordEncrypt(pwBytes, plain),
-                isOrg = false
-            )
+            val result = EricaNativeBridge.nativePasswordEncrypt(pwBytes, plain, status)
+            checkStatus(status[0], isOrg = false)
+            result
         } finally {
             pwBytes.fill(0)
         }
@@ -47,11 +52,11 @@ object EricaCrypto {
 
     fun decryptPasswordBytes(cipher: ByteArray, password: String): ByteArray {
         val pwBytes = password.toByteArray(StandardCharsets.UTF_8)
+        val status = IntArray(1)
         return try {
-            unwrapResponse(
-                EricaNativeBridge.nativePasswordDecrypt(pwBytes, cipher),
-                isOrg = false
-            )
+            val result = EricaNativeBridge.nativePasswordDecrypt(pwBytes, cipher, status)
+            checkStatus(status[0], isOrg = false)
+            result
         } finally {
             pwBytes.fill(0)
         }
@@ -63,7 +68,7 @@ object EricaCrypto {
     fun decryptPasswordText(cipher: ByteArray, password: String): String =
         String(decryptPasswordBytes(cipher, password), StandardCharsets.UTF_8)
 
-    /** Returns a score from 0 to 5 matching Erica's Rust password strength scorer. */
+    /** Returns a score from 0 to 100 (steps of 20) matching Erica's Rust password strength scorer. */
     fun passwordStrength(password: String): Int {
         val pwBytes = password.toByteArray(StandardCharsets.UTF_8)
         return try {
@@ -74,18 +79,25 @@ object EricaCrypto {
     }
 
     fun isOrganizationData(data: ByteArray): Boolean {
-        val result = unwrapResponse(
-            EricaNativeBridge.nativeOrgCall(OP_IS_ORG_DATA, data),
-            isOrg = true
-        )
-        return result.size == 1 && result[0].toInt() == 1
+        if (data.size < 8) return false
+        return if (EricaNativeBridge.isLoaded) {
+            EricaNativeBridge.nativeIsOrgData(data)
+        } else {
+            data[0] == 'E'.code.toByte() &&
+                data[1] == 'R'.code.toByte() &&
+                data[2] == 'I'.code.toByte() &&
+                data[3] == 'C'.code.toByte() &&
+                data[4] == 'A'.code.toByte() &&
+                data[5] == 'O'.code.toByte() &&
+                data[6] == 'R'.code.toByte() &&
+                data[7] == 'G'.code.toByte()
+        }
     }
 
     fun generateOrganizationTokens(): OrganizationTokenPair {
-        val raw = unwrapResponse(
-            EricaNativeBridge.nativeOrgCall(OP_GENERATE_TOKENS, ByteArray(0)),
-            isOrg = true
-        )
+        val status = IntArray(1)
+        val raw = EricaNativeBridge.nativeOrgCall(OP_GENERATE_TOKENS, ByteArray(0), status)
+        checkStatus(status[0], isOrg = true)
         return try {
             parseTokenPair(raw)
         } finally {
@@ -95,11 +107,10 @@ object EricaCrypto {
 
     fun validateOrganizationTokens(token1: String, token2: String): OrganizationTokenPair {
         val payload = encodeTokenPair(token1, token2)
+        val status = IntArray(1)
         return try {
-            val raw = unwrapResponse(
-                EricaNativeBridge.nativeOrgCall(OP_VALIDATE_TOKENS, payload),
-                isOrg = true
-            )
+            val raw = EricaNativeBridge.nativeOrgCall(OP_VALIDATE_TOKENS, payload, status)
+            checkStatus(status[0], isOrg = true)
             try {
                 parseTokenPair(raw)
             } finally {
@@ -112,11 +123,10 @@ object EricaCrypto {
 
     fun tokenCheckValue(token: String): String {
         val bytes = encodeAsciiFixed(token, 16)
+        val status = IntArray(1)
         return try {
-            val raw = unwrapResponse(
-                EricaNativeBridge.nativeOrgCall(OP_CHECK_VALUE, bytes),
-                isOrg = true
-            )
+            val raw = EricaNativeBridge.nativeOrgCall(OP_CHECK_VALUE, bytes, status)
+            checkStatus(status[0], isOrg = true)
             String(raw, StandardCharsets.US_ASCII)
         } finally {
             bytes.fill(0)
@@ -137,11 +147,10 @@ object EricaCrypto {
         System.arraycopy(c1, 0, payload, 32, 5)
         System.arraycopy(c2, 0, payload, 37, 5)
         pair.fill(0)
+        val status = IntArray(1)
         return try {
-            val raw = unwrapResponse(
-                EricaNativeBridge.nativeOrgCall(OP_VALIDATE_CHECKS, payload),
-                isOrg = true
-            )
+            val raw = EricaNativeBridge.nativeOrgCall(OP_VALIDATE_CHECKS, payload, status)
+            checkStatus(status[0], isOrg = true)
             try {
                 parseTokenPair(raw)
             } finally {
@@ -154,33 +163,25 @@ object EricaCrypto {
 
     fun encryptOrganizationBytes(plain: ByteArray, tokens: OrganizationTokenPair): ByteArray {
         val pair = encodeTokenPair(tokens.token1, tokens.token2)
-        val payload = ByteArray(32 + plain.size)
-        System.arraycopy(pair, 0, payload, 0, 32)
-        System.arraycopy(plain, 0, payload, 32, plain.size)
-        pair.fill(0)
+        val status = IntArray(1)
         return try {
-            unwrapResponse(
-                EricaNativeBridge.nativeOrgCall(OP_ORG_ENCRYPT, payload),
-                isOrg = true
-            )
+            val result = EricaNativeBridge.nativeOrgEncrypt(pair, plain, status)
+            checkStatus(status[0], isOrg = true)
+            result
         } finally {
-            payload.fill(0)
+            pair.fill(0)
         }
     }
 
     fun decryptOrganizationBytes(cipher: ByteArray, tokens: OrganizationTokenPair): ByteArray {
         val pair = encodeTokenPair(tokens.token1, tokens.token2)
-        val payload = ByteArray(32 + cipher.size)
-        System.arraycopy(pair, 0, payload, 0, 32)
-        System.arraycopy(cipher, 0, payload, 32, cipher.size)
-        pair.fill(0)
+        val status = IntArray(1)
         return try {
-            unwrapResponse(
-                EricaNativeBridge.nativeOrgCall(OP_ORG_DECRYPT, payload),
-                isOrg = true
-            )
+            val result = EricaNativeBridge.nativeOrgDecrypt(pair, cipher, status)
+            checkStatus(status[0], isOrg = true)
+            result
         } finally {
-            payload.fill(0)
+            pair.fill(0)
         }
     }
 
@@ -192,14 +193,114 @@ object EricaCrypto {
 
     fun countWords(text: String): Int {
         if (text.isEmpty()) return 0
-        val buf = ByteBuffer.allocate(text.length * 2).order(ByteOrder.LITTLE_ENDIAN)
-        for (ch in text) {
-            buf.putShort(ch.code.toShort())
-        }
-        return EricaNativeBridge.nativeCountWordsUtf16(buf.array()).toInt()
+        return EricaNativeBridge.nativeCountWordsString(text)
     }
 
+    // --- Direct Android SAF File-Descriptor Operations (Zero Large JVM Heap Buffers) ---
+
+    /** Returns 0 if empty, 1 if Password Mode, 2 if Organization Mode. Throws IOException on error. */
+    fun inspectFdHeader(fd: Int): Int {
+        val res = EricaNativeBridge.nativeInspectFdHeader(fd)
+        if (res < 0) throw IOException("Unable to inspect file header.")
+        return res
+    }
+
+    fun verifyDestinationFd(fd: Int, targetMode: Int, tokens: OrganizationTokenPair?) {
+        val pair = tokens?.let { encodeTokenPair(it.token1, it.token2) }
+        try {
+            val status = EricaNativeBridge.nativeVerifyDestinationFd(fd, targetMode, pair)
+            checkStatus(status, isOrg = targetMode == MODE_ORGANIZATION)
+        } finally {
+            pair?.fill(0)
+        }
+    }
+
+    fun saveDocumentToFd(
+        mode: Int,
+        password: String?,
+        tokens: OrganizationTokenPair?,
+        bodyHtml: String,
+        destFd: Int
+    ) {
+        val secret = encodeSecret(mode, password, tokens)
+        try {
+            val status = EricaNativeBridge.nativeSaveDocumentToFd(mode, secret, bodyHtml, destFd)
+            checkStatus(status, isOrg = mode == MODE_ORGANIZATION)
+        } finally {
+            secret.fill(0)
+        }
+    }
+
+    fun openDocumentFromFd(
+        mode: Int,
+        password: String?,
+        tokens: OrganizationTokenPair?,
+        srcFd: Int
+    ): OpenedNativeDocument {
+        val secret = encodeSecret(mode, password, tokens)
+        val meta = IntArray(3)
+        return try {
+            val sanitizedHtml = EricaNativeBridge.nativeOpenDocumentFromFd(mode, secret, srcFd, meta)
+            checkStatus(meta[0], isOrg = mode == MODE_ORGANIZATION)
+            OpenedNativeDocument(
+                sanitizedBodyHtml = sanitizedHtml,
+                wordCount = meta[1],
+                hasContent = meta[2] != 0
+            )
+        } finally {
+            secret.fill(0)
+        }
+    }
+
+    fun encryptImageFd(
+        mode: Int,
+        password: String?,
+        tokens: OrganizationTokenPair?,
+        extension: String,
+        srcFd: Int,
+        destFd: Int
+    ) {
+        val secret = encodeSecret(mode, password, tokens)
+        try {
+            val status = EricaNativeBridge.nativeEncryptImageFd(mode, secret, extension, srcFd, destFd)
+            checkStatus(status, isOrg = mode == MODE_ORGANIZATION)
+        } finally {
+            secret.fill(0)
+        }
+    }
+
+    fun decryptImageFdToFile(
+        mode: Int,
+        password: String?,
+        tokens: OrganizationTokenPair?,
+        srcFd: Int,
+        destPath: String
+    ): String {
+        val secret = encodeSecret(mode, password, tokens)
+        val status = IntArray(1)
+        return try {
+            val ext = EricaNativeBridge.nativeDecryptImageFdToFile(mode, secret, srcFd, destPath, status)
+            checkStatus(status[0], isOrg = mode == MODE_ORGANIZATION)
+            ext
+        } finally {
+            secret.fill(0)
+        }
+    }
+
+    fun copyFileToFdAndRemove(srcPath: String, destFd: Int) {
+        val status = EricaNativeBridge.nativeCopyFileToFdAndRemove(srcPath, destFd)
+        checkStatus(status, isOrg = false)
+    }
+
+    // --- Image Wire Framing ---
+
     fun packImagePayload(imageBytes: ByteArray, extension: String): ByteArray {
+        if (EricaNativeBridge.isLoaded) {
+            val status = IntArray(1)
+            val result = EricaNativeBridge.nativePackImagePayload(imageBytes, extension, status)
+            checkStatus(status[0], isOrg = false)
+            return result
+        }
         val normalizedExt = if (extension.isNotEmpty() && !extension.startsWith(".")) {
             ".$extension"
         } else {
@@ -216,6 +317,16 @@ object EricaCrypto {
     }
 
     fun unpackImagePayload(payload: ByteArray): EncryptedImagePayload {
+        if (EricaNativeBridge.isLoaded) {
+            val meta = IntArray(2)
+            val ext = EricaNativeBridge.nativeUnpackImageHeader(payload, meta)
+            checkStatus(meta[0], isOrg = false)
+            val dataStart = meta[1]
+            return EncryptedImagePayload(
+                extension = ext,
+                imageBytes = payload.copyOfRange(dataStart, payload.size)
+            )
+        }
         if (payload.size <= IMAGE_MAGIC.size) {
             throw InvalidFileFormatException("Invalid encrypted image format.")
         }
@@ -232,6 +343,20 @@ object EricaCrypto {
         val extension = String(payload, IMAGE_MAGIC.size + 1, extLen, StandardCharsets.UTF_8)
         val imageBytes = payload.copyOfRange(dataStart, payload.size)
         return EncryptedImagePayload(extension = extension, imageBytes = imageBytes)
+    }
+
+    private fun encodeSecret(
+        mode: Int,
+        password: String?,
+        tokens: OrganizationTokenPair?
+    ): ByteArray = when (mode) {
+        MODE_PASSWORD -> requireNotNull(password) { "Password is required." }
+            .toByteArray(StandardCharsets.UTF_8)
+        MODE_ORGANIZATION -> {
+            val pair = requireNotNull(tokens) { "Organization tokens are not configured." }
+            encodeTokenPair(pair.token1, pair.token2)
+        }
+        else -> throw IllegalArgumentException("Unsupported encryption mode.")
     }
 
     private fun encodeAsciiFixed(value: String, expectedLen: Int): ByteArray {
@@ -268,15 +393,9 @@ object EricaCrypto {
         return OrganizationTokenPair(text.substring(0, 16), text.substring(16, 32))
     }
 
-    private fun unwrapResponse(response: ByteArray, isOrg: Boolean): ByteArray {
-        if (response.isEmpty()) {
-            throw IllegalStateException("Native crypto backend returned empty response.")
-        }
-        val status = response[0].toInt() and 0xFF
-        if (status == 0) {
-            return if (response.size == 1) ByteArray(0) else response.copyOfRange(1, response.size)
-        }
+    internal fun checkStatus(status: Int, isOrg: Boolean) {
         when (status) {
+            0 -> return
             1 -> throw IllegalArgumentException(
                 if (isOrg) {
                     "Each token requires exactly 16 ASCII decimal digits (0-9), and the two tokens must be distinct."
@@ -295,6 +414,7 @@ object EricaCrypto {
             6 -> throw ProtectionModeMismatchException(
                 "Protection modes differ. Save As to a new filename to convert this file."
             )
+            7 -> throw IOException("Native file I/O operation failed.")
             else -> throw IllegalStateException("Native crypto operation failed with status $status.")
         }
     }

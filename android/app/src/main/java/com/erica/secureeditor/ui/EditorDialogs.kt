@@ -57,12 +57,34 @@ val ERICA_FONT_FAMILIES = listOf(
     "Verdana"
 )
 
+private val HEX_COLOR_REGEX = Regex("^#[0-9A-Fa-f]{6}$")
+
 private val COLOR_SWATCHES = listOf(
-    "#000000", "#FFFFFF", "#D4D4D4", "#6C757D", "#202124",
-    "#E53935", "#D81B60", "#8E24AA", "#5E35B1", "#3949AB",
-    "#1E88E5", "#245A81", "#007ACC", "#00897B", "#43A047",
-    "#7CB342", "#FDD835", "#FB8C00", "#F4511E", "#EAF2F8",
-    "#FFF59D", "#C8E6C9", "#FFCDD2", "#D1C4E9", "#B3E5FC"
+    "#000000" to Color(0xFF000000),
+    "#FFFFFF" to Color(0xFFFFFFFF),
+    "#D4D4D4" to Color(0xFFD4D4D4),
+    "#6C757D" to Color(0xFF6C757D),
+    "#202124" to Color(0xFF202124),
+    "#E53935" to Color(0xFFE53935),
+    "#D81B60" to Color(0xFFD81B60),
+    "#8E24AA" to Color(0xFF8E24AA),
+    "#5E35B1" to Color(0xFF5E35B1),
+    "#3949AB" to Color(0xFF3949AB),
+    "#1E88E5" to Color(0xFF1E88E5),
+    "#245A81" to Color(0xFF245A81),
+    "#007ACC" to Color(0xFF007ACC),
+    "#00897B" to Color(0xFF00897B),
+    "#43A047" to Color(0xFF43A047),
+    "#7CB342" to Color(0xFF7CB342),
+    "#FDD835" to Color(0xFFFDD835),
+    "#FB8C00" to Color(0xFFFB8C00),
+    "#F4511E" to Color(0xFFF4511E),
+    "#EAF2F8" to Color(0xFFEAF2F8),
+    "#FFF59D" to Color(0xFFFFF59D),
+    "#C8E6C9" to Color(0xFFC8E6C9),
+    "#FFCDD2" to Color(0xFFFFCDD2),
+    "#D1C4E9" to Color(0xFFD1C4E9),
+    "#B3E5FC" to Color(0xFFB3E5FC)
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -477,7 +499,7 @@ fun ColorPickerDialog(
                 shape = RoundedCornerShape(4.dp)
             ) { Text("Cancel") }
             Button(
-                enabled = Regex("^#[0-9A-Fa-f]{6}$").matches(hexInput.trim()),
+                enabled = HEX_COLOR_REGEX.matches(hexInput.trim()),
                 onClick = { onColorSelected(hexInput.trim()) },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = colors.accent,
@@ -492,8 +514,7 @@ fun ColorPickerDialog(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            COLOR_SWATCHES.forEach { hex ->
-                val swatchColor = Color(android.graphics.Color.parseColor(hex))
+            COLOR_SWATCHES.forEach { (hex, swatchColor) ->
                 Box(
                     modifier = Modifier
                         .size(36.dp)

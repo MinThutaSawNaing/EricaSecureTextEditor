@@ -11,10 +11,11 @@ const ENVELOPE: u32 = 2;
 const INTEGRITY: u32 = 3;
 const DPAPI: u32 = 4;
 const SYSTEM: u32 = 5;
-const DESTINATION: u32 = 6;
-const IO: u32 = 7;
+pub(crate) const DESTINATION: u32 = 6;
+pub(crate) const IO: u32 = 7;
 const PANIC: u32 = 1359;
-const MAGIC: &[u8; 8] = b"ERICAORG";
+pub(crate) const MAGIC: &[u8; 8] = b"ERICAORG";
+pub(crate) const ORG_HEADER_LEN: usize = 37; // MAGIC(8) + version(1) + salt(16) + nonce(12)
 const CHECK_DOMAIN: &[u8] = b"ERICAORG\0CHECK\x01";
 const KEY_DOMAIN: &[u8] = b"ERICAORG\0TOKENS\x01";
 const DPAPI_PAYLOAD: &[u8] = b"ERICAORG-TOKENS\x01";
@@ -81,18 +82,18 @@ fn encrypt_fixed(value: &[u8], raw: &[u8], salt: &[u8; 16], nonce: &[u8; 12]) ->
     out.push(1);
     out.extend_from_slice(salt);
     out.extend_from_slice(nonce);
+    out.extend_from_slice(raw);
     let key = derive(value, salt)?;
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| SYSTEM)?;
-    let mut body = Zeroizing::new(raw.to_vec());
+    let (header, body) = out.split_at_mut(ORG_HEADER_LEN);
     let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(nonce), &out, &mut body)
+        .encrypt_in_place_detached(Nonce::from_slice(nonce), header, body)
         .map_err(|_| SYSTEM)?;
-    out.extend_from_slice(&body);
     out.extend_from_slice(&tag);
     Ok(out)
 }
 
-fn encrypt(value: &[u8], raw: &[u8]) -> Result<Secret> {
+pub(crate) fn encrypt(value: &[u8], raw: &[u8]) -> Result<Secret> {
     let mut random = Zeroizing::new([0u8; 28]);
     random_fill(random.as_mut())?;
     encrypt_fixed(
@@ -103,7 +104,70 @@ fn encrypt(value: &[u8], raw: &[u8]) -> Result<Secret> {
     )
 }
 
-fn decrypt(value: &[u8], data: &[u8]) -> Result<Secret> {
+/// Encrypt a buffer in-place when `buf` already has `ORG_HEADER_LEN` (37) reserved bytes
+/// at the front (`buf[37..]` holds the plaintext). Single-buffer zero-copy encryption!
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub(crate) fn encrypt_in_place_prefixed(value: &[u8], mut buf: Secret) -> Result<Vec<u8>> {
+    pair(value)?;
+    if buf.len() < ORG_HEADER_LEN {
+        return Err(INVALID);
+    }
+    let total_len = buf
+        .len()
+        .checked_add(16)
+        .filter(|n| *n <= isize::MAX as usize)
+        .ok_or(INVALID)?;
+    let mut random = Zeroizing::new([0u8; 28]);
+    random_fill(random.as_mut())?;
+    let salt: &[u8; 16] = random[..16].try_into().map_err(|_| SYSTEM)?;
+    let nonce: &[u8; 12] = random[16..].try_into().map_err(|_| SYSTEM)?;
+
+    let extra = total_len - buf.len();
+    buf.reserve(extra);
+    buf[..8].copy_from_slice(MAGIC);
+    buf[8] = 1;
+    buf[9..25].copy_from_slice(salt);
+    buf[25..ORG_HEADER_LEN].copy_from_slice(nonce);
+
+    let key = derive(value, salt)?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| SYSTEM)?;
+    let (header, body) = buf.split_at_mut(ORG_HEADER_LEN);
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(nonce), header, body)
+        .map_err(|_| SYSTEM)?;
+    buf.extend_from_slice(&tag);
+    Ok(std::mem::take(&mut *buf))
+}
+
+/// Decrypt an organization envelope in-place, returning the range of plaintext bytes
+/// inside `buf` (`ORG_HEADER_LEN..end`). Zero extra full-buffer copies!
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub(crate) fn decrypt_in_place(value: &[u8], buf: &mut [u8]) -> Result<std::ops::Range<usize>> {
+    pair(value)?;
+    if buf.len() < 53 || !buf.starts_with(MAGIC) || buf[8] != 1 {
+        return Err(ENVELOPE);
+    }
+    let end = buf.len() - 16;
+    let key = derive(value, &buf[9..25])?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| SYSTEM)?;
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&buf[25..ORG_HEADER_LEN]);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&buf[end..]);
+    let (header, rest) = buf.split_at_mut(ORG_HEADER_LEN);
+    let body = &mut rest[..(end - ORG_HEADER_LEN)];
+    cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(&nonce),
+            header,
+            body,
+            Tag::from_slice(&tag),
+        )
+        .map_err(|_| INTEGRITY)?;
+    Ok(ORG_HEADER_LEN..end)
+}
+
+pub(crate) fn decrypt(value: &[u8], data: &[u8]) -> Result<Secret> {
     pair(value)?;
     if data.len() < 53 || !data.starts_with(MAGIC) || data[8] != 1 {
         return Err(ENVELOPE);
@@ -121,6 +185,11 @@ fn decrypt(value: &[u8], data: &[u8]) -> Result<Secret> {
         )
         .map_err(|_| INTEGRITY)?;
     Ok(raw)
+}
+
+#[cfg(unix)]
+pub(crate) fn is_org_magic(data: &[u8]) -> bool {
+    data.starts_with(MAGIC)
 }
 
 fn generate_with(mut fill: impl FnMut(&mut [u8]) -> Result<()>) -> Result<Secret> {

@@ -14,18 +14,19 @@ use std::{panic::catch_unwind, ptr};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
-const OK: u32 = 0;
-const INVALID: u32 = 1;
-const ENVELOPE: u32 = 2;
-const INTEGRITY: u32 = 3;
-const SYSTEM: u32 = 5;
+pub(crate) const OK: u32 = 0;
+pub(crate) const INVALID: u32 = 1;
+pub(crate) const ENVELOPE: u32 = 2;
+pub(crate) const INTEGRITY: u32 = 3;
+pub(crate) const SYSTEM: u32 = 5;
 const PANIC: u32 = 1359;
 
 const PBKDF2_ITERATIONS: u32 = 100_000;
 const BLOCK_SIZE: usize = 16;
-const SALT_LEN: usize = 16;
-const IV_LEN: usize = 16;
-const TAG_LEN: usize = 32;
+pub(crate) const SALT_LEN: usize = 16;
+pub(crate) const IV_LEN: usize = 16;
+pub(crate) const TAG_LEN: usize = 32;
+pub(crate) const PASSWORD_PREFIX_LEN: usize = SALT_LEN + IV_LEN; // 32
 const MIN_ENVELOPE_LEN: usize = SALT_LEN + IV_LEN + BLOCK_SIZE + TAG_LEN; // 80
 
 type Result<T> = std::result::Result<T, u32>;
@@ -151,20 +152,10 @@ fn derive_key_32(password: &[u8], salt: &[u8]) -> Zeroizing<[u8; 32]> {
     acc
 }
 
-fn aes256_cbc_encrypt_pkcs7(key: &[u8; 32], iv: &[u8; 16], plain: &[u8]) -> Result<Vec<u8>> {
-    let pad_len = BLOCK_SIZE - (plain.len() % BLOCK_SIZE);
-    let total_len = plain
-        .len()
-        .checked_add(pad_len)
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or(INVALID)?;
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(plain);
-    out.resize(total_len, pad_len as u8);
-
+fn aes256_cbc_encrypt_blocks_in_place(key: &[u8; 32], iv: &[u8; 16], blocks: &mut [u8]) {
     let cipher = Aes256::new(GenericArray::from_slice(key));
     let mut prev = *iv;
-    for chunk in out.as_chunks_mut::<BLOCK_SIZE>().0 {
+    for chunk in blocks.as_chunks_mut::<BLOCK_SIZE>().0 {
         for (b, p) in chunk.iter_mut().zip(prev.iter()) {
             *b ^= *p;
         }
@@ -172,22 +163,20 @@ fn aes256_cbc_encrypt_pkcs7(key: &[u8; 32], iv: &[u8; 16], plain: &[u8]) -> Resu
         prev.copy_from_slice(chunk);
     }
     prev.zeroize();
-    Ok(out)
 }
 
-fn aes256_cbc_decrypt_pkcs7(
+fn aes256_cbc_decrypt_pkcs7_in_place(
     key: &[u8; 32],
     iv: &[u8; 16],
-    ciphertext: &[u8],
-) -> Result<Zeroizing<Vec<u8>>> {
-    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(BLOCK_SIZE) {
+    buf: &mut [u8],
+) -> Result<usize> {
+    if buf.is_empty() || !buf.len().is_multiple_of(BLOCK_SIZE) {
         return Err(ENVELOPE);
     }
     let cipher = Aes256::new(GenericArray::from_slice(key));
-    let mut plain = Zeroizing::new(ciphertext.to_vec());
     let mut prev = *iv;
     let mut next_prev = [0u8; BLOCK_SIZE];
-    for chunk in plain.as_chunks_mut::<BLOCK_SIZE>().0 {
+    for chunk in buf.as_chunks_mut::<BLOCK_SIZE>().0 {
         next_prev.copy_from_slice(chunk);
         cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
         for (b, p) in chunk.iter_mut().zip(prev.iter()) {
@@ -198,19 +187,32 @@ fn aes256_cbc_decrypt_pkcs7(
     prev.zeroize();
     next_prev.zeroize();
 
-    let pad_byte = *plain.last().ok_or(INTEGRITY)?;
+    let pad_byte = *buf.last().ok_or(INTEGRITY)?;
     let pad_len = usize::from(pad_byte);
-    if pad_len == 0 || pad_len > BLOCK_SIZE || pad_len > plain.len() {
+    if pad_len == 0 || pad_len > BLOCK_SIZE || pad_len > buf.len() {
         return Err(INTEGRITY);
     }
-    let pad_start = plain.len() - pad_len;
+    let pad_start = buf.len() - pad_len;
     let mut pad_bad = 0u8;
-    for &b in &plain[pad_start..] {
+    for &b in &buf[pad_start..] {
         pad_bad |= b ^ pad_byte;
     }
     if pad_bad != 0 {
         return Err(INTEGRITY);
     }
+    Ok(pad_start)
+}
+
+fn aes256_cbc_decrypt_pkcs7(
+    key: &[u8; 32],
+    iv: &[u8; 16],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(BLOCK_SIZE) {
+        return Err(ENVELOPE);
+    }
+    let mut plain = Zeroizing::new(ciphertext.to_vec());
+    let pad_start = aes256_cbc_decrypt_pkcs7_in_place(key, iv, &mut plain)?;
     plain.truncate(pad_start);
     Ok(plain)
 }
@@ -221,26 +223,87 @@ fn encrypt_with_fixed(
     salt: &[u8; SALT_LEN],
     iv: &[u8; IV_LEN],
 ) -> Result<Vec<u8>> {
-    let key = derive_key_32(password, salt);
-    let ciphertext = aes256_cbc_encrypt_pkcs7(&key, iv, plain)?;
-    let body_len = SALT_LEN
-        .checked_add(IV_LEN)
-        .and_then(|n| n.checked_add(ciphertext.len()))
-        .ok_or(INVALID)?;
+    let pad_len = BLOCK_SIZE - (plain.len() % BLOCK_SIZE);
+    let cipher_len = plain.len().checked_add(pad_len).ok_or(INVALID)?;
+    let body_len = PASSWORD_PREFIX_LEN.checked_add(cipher_len).ok_or(INVALID)?;
     let total_len = body_len
         .checked_add(TAG_LEN)
         .filter(|&n| n <= isize::MAX as usize)
         .ok_or(INVALID)?;
+
+    let key = derive_key_32(password, salt);
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(salt);
     out.extend_from_slice(iv);
-    out.extend_from_slice(&ciphertext);
+    out.extend_from_slice(plain);
+    out.resize(body_len, pad_len as u8);
+    aes256_cbc_encrypt_blocks_in_place(&key, iv, &mut out[PASSWORD_PREFIX_LEN..body_len]);
     let tag = hmac_sha256(&*key, &out[..body_len]);
     out.extend_from_slice(&tag);
     Ok(out)
 }
 
-fn encrypt_password_bytes(password: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+/// Encrypt a plaintext buffer in-place when `buf` already has `PASSWORD_PREFIX_LEN` (32)
+/// reserved bytes at the front (`buf[32..]` holds the plaintext). Avoids allocating a
+/// second full-size copy for large images/documents on low-RAM Android devices.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub(crate) fn encrypt_password_in_place_prefixed(
+    password: &[u8],
+    mut buf: Zeroizing<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    if buf.len() < PASSWORD_PREFIX_LEN {
+        return Err(INVALID);
+    }
+    let plain_len = buf.len() - PASSWORD_PREFIX_LEN;
+    let pad_len = BLOCK_SIZE - (plain_len % BLOCK_SIZE);
+    let body_len = buf.len().checked_add(pad_len).ok_or(INVALID)?;
+    let total_len = body_len
+        .checked_add(TAG_LEN)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(INVALID)?;
+
+    let mut random = Zeroizing::new([0u8; SALT_LEN + IV_LEN]);
+    random_fill(random.as_mut())?;
+    let salt: &[u8; SALT_LEN] = random[..SALT_LEN].try_into().map_err(|_| SYSTEM)?;
+    let iv: &[u8; IV_LEN] = random[SALT_LEN..].try_into().map_err(|_| SYSTEM)?;
+
+    let key = derive_key_32(password, salt);
+    let extra = total_len - buf.len();
+    buf.reserve(extra);
+    buf[..SALT_LEN].copy_from_slice(salt);
+    buf[SALT_LEN..PASSWORD_PREFIX_LEN].copy_from_slice(iv);
+    buf.resize(body_len, pad_len as u8);
+    aes256_cbc_encrypt_blocks_in_place(&key, iv, &mut buf[PASSWORD_PREFIX_LEN..body_len]);
+    let tag = hmac_sha256(&*key, &buf[..body_len]);
+    buf.extend_from_slice(&tag);
+    Ok(std::mem::take(&mut *buf))
+}
+
+/// Decrypt a password-mode envelope in-place, returning the range of plaintext bytes
+/// inside `buf` (`PASSWORD_PREFIX_LEN..plain_end`). Zero extra full-buffer copies!
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub(crate) fn decrypt_password_in_place(
+    password: &[u8],
+    buf: &mut [u8],
+) -> Result<std::ops::Range<usize>> {
+    if buf.len() < MIN_ENVELOPE_LEN || !(buf.len() - 64).is_multiple_of(BLOCK_SIZE) {
+        return Err(ENVELOPE);
+    }
+    let body_end = buf.len() - TAG_LEN;
+    let key = derive_key_32(password, &buf[..SALT_LEN]);
+    let expected_tag = hmac_sha256(&*key, &buf[..body_end]);
+    if !bool::from(buf[body_end..].ct_eq(&expected_tag)) {
+        return Err(INTEGRITY);
+    }
+    let iv: [u8; IV_LEN] = buf[SALT_LEN..PASSWORD_PREFIX_LEN]
+        .try_into()
+        .map_err(|_| ENVELOPE)?;
+    let plain_len =
+        aes256_cbc_decrypt_pkcs7_in_place(&key, &iv, &mut buf[PASSWORD_PREFIX_LEN..body_end])?;
+    Ok(PASSWORD_PREFIX_LEN..PASSWORD_PREFIX_LEN + plain_len)
+}
+
+pub(crate) fn encrypt_password_bytes(password: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     let mut random = Zeroizing::new([0u8; SALT_LEN + IV_LEN]);
     random_fill(random.as_mut())?;
     let salt: &[u8; SALT_LEN] = random[..SALT_LEN].try_into().map_err(|_| SYSTEM)?;
@@ -248,7 +311,7 @@ fn encrypt_password_bytes(password: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     encrypt_with_fixed(password, plain, salt, iv)
 }
 
-fn decrypt_password_bytes(password: &[u8], data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn decrypt_password_bytes(password: &[u8], data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     if data.len() < MIN_ENVELOPE_LEN || !(data.len() - 64).is_multiple_of(BLOCK_SIZE) {
         return Err(ENVELOPE);
     }
@@ -268,7 +331,7 @@ fn decrypt_password_bytes(password: &[u8], data: &[u8]) -> Result<Zeroizing<Vec<
     aes256_cbc_decrypt_pkcs7(&key, iv, ciphertext)
 }
 
-fn password_strength_score(password: &str) -> u32 {
+pub(crate) fn password_strength_score(password: &str) -> u32 {
     let mut char_count: usize = 0;
     let mut has_lower = false;
     let mut has_upper = false;

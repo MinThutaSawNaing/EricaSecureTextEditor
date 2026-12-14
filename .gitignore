@@ -9,3 +9,7 @@ Thumbs.db
 Desktop.ini
 /erica_storage.dll
 target/
+*.jks
+*.keystore
+keystore.properties
+dist-android/

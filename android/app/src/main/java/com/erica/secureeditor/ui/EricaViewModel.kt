@@ -6,12 +6,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.erica.secureeditor.crypto.EricaCrypto
 import com.erica.secureeditor.crypto.KeystoreTokenVault
 import com.erica.secureeditor.crypto.OrganizationTokenPair
-import com.erica.secureeditor.data.DocumentOpenInspection
 import com.erica.secureeditor.data.DocumentRepository
 import com.erica.secureeditor.data.RecoveryManager
 import com.erica.secureeditor.model.EditorFormatState
@@ -32,9 +32,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
+@Immutable
 sealed class PasswordPromptAction {
-    data class OpenDocument(val uri: Uri, val displayName: String, val cipherBytes: ByteArray) : PasswordPromptAction()
+    data class OpenDocument(val uri: Uri, val displayName: String) : PasswordPromptAction()
     data class SaveDocument(
         val uri: Uri,
         val tabId: String,
@@ -43,21 +46,24 @@ sealed class PasswordPromptAction {
         val closeTabAfterSave: Boolean = false
     ) : PasswordPromptAction()
     data class EncryptImage(val sourceImageUri: Uri, val destUri: Uri) : PasswordPromptAction()
-    data class DecryptImage(val sourceDisplayName: String, val cipherBytes: ByteArray) : PasswordPromptAction()
+    data class DecryptImage(val sourceUri: Uri, val sourceDisplayName: String) : PasswordPromptAction()
 }
 
+@Immutable
 data class PendingDecryptedImageSave(
     val suggestedFileName: String,
     val extension: String,
-    val imageBytes: ByteArray
+    val tempFile: File
 )
 
+@Immutable
 data class PendingCloseTabPrompt(
     val tabIndex: Int,
     val tabId: String,
     val title: String
 )
 
+@Immutable
 data class ConfirmDialogState(
     val title: String,
     val message: String,
@@ -67,11 +73,13 @@ data class ConfirmDialogState(
     val onConfirm: () -> Unit
 )
 
+@Immutable
 data class InfoDialogState(
     val title: String,
     val message: String
 )
 
+@Immutable
 data class EricaUiState(
     val tabs: List<EditorTab> = listOf(EditorTab()),
     val activeTabIndex: Int = 0,
@@ -83,7 +91,6 @@ data class EricaUiState(
     val showFormatToolbar: Boolean = true,
     val zoomPercent: Int = 100,
     val timeoutSeconds: Int = 3600,
-    val remainingLockSeconds: Int = 3600,
     val autoLockTriggered: Boolean = false,
     val recentFiles: List<RecentFileEntry> = emptyList(),
     val isBusy: Boolean = false,
@@ -118,6 +125,8 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = DocumentRepository(application)
     private val recoveryManager = RecoveryManager(application, vault)
 
+    private val initialTimeoutSeconds = prefs.getInt("idle_timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+
     private val _uiState = MutableStateFlow(
         EricaUiState(
             isOrgEnrolled = vault.hasOrganizationTokens(),
@@ -130,22 +139,41 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
             isScreenProtected = prefs.getBoolean("screen_protected", true),
             showFormatToolbar = prefs.getBoolean("show_format_toolbar", true),
             zoomPercent = prefs.getInt("zoom_percent", 100).coerceIn(60, 240),
-            timeoutSeconds = prefs.getInt("idle_timeout_seconds", DEFAULT_TIMEOUT_SECONDS),
-            remainingLockSeconds = prefs.getInt("idle_timeout_seconds", DEFAULT_TIMEOUT_SECONDS),
+            timeoutSeconds = initialTimeoutSeconds,
             recentFiles = loadRecentFilesFromPrefs()
         )
     )
     val uiState: StateFlow<EricaUiState> = _uiState.asStateFlow()
 
+    /**
+     * Separate 1Hz countdown flow collected ONLY by the status bar timer badge so ticking every
+     * second never triggers recomposition of EditorScreen, toolbars, tabs, or WebView.
+     */
+    private val _remainingLockSeconds = MutableStateFlow(initialTimeoutSeconds)
+    val remainingLockSeconds: StateFlow<Int> = _remainingLockSeconds.asStateFlow()
+
     private var recoveryDebounceJob: Job? = null
     private var clipboardClearJob: Job? = null
     private var idleTimerJob: Job? = null
     private var periodicRecoveryJob: Job? = null
+    private var analyzeJob: Job? = null
+
+    // Tracks whether any tab content changed since the last recovery.enc write,
+    // avoiding wasteful 100k-iteration PBKDF2 runs every 60 seconds when idle.
+    private val recoveryRevision = AtomicLong(0L)
+    private val lastSavedRecoveryRevision = AtomicLong(0L)
 
     init {
+        viewModelScope.launch(Dispatchers.IO) { repository.cleanupStaleTempImages() }
         checkRecoverySnapshot()
         startIdleLockTimer()
         startPeriodicRecoveryTimer()
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        _uiState.value.pendingDecryptedImage?.tempFile?.let { runCatching { it.delete() } }
+        vault.wipeMemoryCaches()
     }
 
     // --- Timers (Idle Auto-Lock & 60s Recovery & 5-min Clipboard Clear) ---
@@ -157,18 +185,14 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                 delay(1_000L)
                 val cur = _uiState.value
                 if (cur.isBusy || cur.autoLockTriggered) continue
-                val next = cur.remainingLockSeconds - 1
+                val next = _remainingLockSeconds.value - 1
                 if (next <= 0) {
-                    saveRecoverySnapshotNow()
-                    _uiState.update {
-                        it.copy(
-                            remainingLockSeconds = 0,
-                            autoLockTriggered = true
-                        )
-                    }
+                    _remainingLockSeconds.value = 0
+                    saveRecoverySnapshotNow(force = false)
+                    _uiState.update { it.copy(autoLockTriggered = true) }
                     break
                 } else {
-                    _uiState.update { it.copy(remainingLockSeconds = next) }
+                    _remainingLockSeconds.value = next
                 }
             }
         }
@@ -179,25 +203,25 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         periodicRecoveryJob = viewModelScope.launch {
             while (isActive) {
                 delay(RECOVERY_AUTOSAVE_INTERVAL_MS)
-                saveRecoverySnapshotNow()
+                saveRecoverySnapshotNow(force = false)
             }
         }
     }
 
     fun resetIdleTimer() {
-        _uiState.update { state ->
-            if (state.autoLockTriggered) state
-            else state.copy(remainingLockSeconds = state.timeoutSeconds)
+        val state = _uiState.value
+        if (!state.autoLockTriggered) {
+            _remainingLockSeconds.value = state.timeoutSeconds
         }
     }
 
     fun setIdleTimeoutSeconds(seconds: Int) {
         val clamped = seconds.coerceIn(60, 7200)
         prefs.edit().putInt("idle_timeout_seconds", clamped).apply()
+        _remainingLockSeconds.value = clamped
         _uiState.update {
             it.copy(
                 timeoutSeconds = clamped,
-                remainingLockSeconds = clamped,
                 infoDialog = InfoDialogState("Timer", "Auto-lock set to ${clamped / 60} min.")
             )
         }
@@ -260,34 +284,40 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
     fun restoreRecoverySnapshot() {
         val snapshots = _uiState.value.pendingRecoveryTabs
         if (snapshots.isEmpty()) return
-        val restoredTabs = snapshots.map { snap ->
-            val plain = HtmlCodec.htmlToPlainText(snap.html)
-            val mode = when (snap.protectionMode) {
-                "organization" -> ProtectionMode.ORGANIZATION
-                "password" -> ProtectionMode.PASSWORD
-                else -> null
+        viewModelScope.launch {
+            val restoredTabs = withContext(Dispatchers.Default) {
+                snapshots.map { snap ->
+                    val safeBody = HtmlCodec.sanitizeForEditor(snap.html)
+                    val stats = HtmlCodec.analyzeHtml(safeBody)
+                    val mode = when (snap.protectionMode) {
+                        "organization" -> ProtectionMode.ORGANIZATION
+                        "password" -> ProtectionMode.PASSWORD
+                        else -> null
+                    }
+                    EditorTab(
+                        title = snap.title,
+                        html = safeBody,
+                        hasContent = stats.hasContent,
+                        uri = snap.uriString?.let(Uri::parse),
+                        protectionMode = mode,
+                        isDirty = true,
+                        wordCount = stats.wordCount,
+                        loadGeneration = 1
+                    )
+                }
             }
-            EditorTab(
-                title = snap.title,
-                html = snap.html,
-                plainText = plain,
-                uri = snap.uriString?.let(Uri::parse),
-                protectionMode = mode,
-                isDirty = true,
-                wordCount = computeWordCount(plain),
-                loadGeneration = 1
-            )
+            _uiState.update {
+                it.copy(
+                    tabs = restoredTabs,
+                    activeTabIndex = 0,
+                    pendingRecoveryTabs = emptyList(),
+                    statusMessage = "Recovered unsaved workspace."
+                )
+            }
+            markRecoveryDirty()
+            withContext(Dispatchers.IO) { recoveryManager.clearSnapshot() }
+            scheduleRecoveryAutosave()
         }
-        _uiState.update {
-            it.copy(
-                tabs = restoredTabs,
-                activeTabIndex = 0,
-                pendingRecoveryTabs = emptyList(),
-                statusMessage = "Recovered unsaved workspace."
-            )
-        }
-        viewModelScope.launch(Dispatchers.IO) { recoveryManager.clearSnapshot() }
-        scheduleRecoveryAutosave()
     }
 
     fun discardRecoverySnapshot() {
@@ -298,29 +328,31 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
     fun onAppBackgrounded() {
         updateSessionMetadata()
         viewModelScope.launch {
-            saveRecoverySnapshotNow()
+            saveRecoverySnapshotNow(force = false)
         }
     }
 
-    private suspend fun saveRecoverySnapshotNow() {
+    private fun markRecoveryDirty() {
+        recoveryRevision.incrementAndGet()
+    }
+
+    private suspend fun saveRecoverySnapshotNow(force: Boolean) {
+        val currentRev = recoveryRevision.get()
+        if (!force && currentRev == lastSavedRecoveryRevision.get()) {
+            return
+        }
         val state = _uiState.value
         val dirtyTabs = state.tabs.filter { tab ->
-            (tab.plainText.isNotBlank() || tab.html.contains("<table", ignoreCase = true)) &&
-                (tab.isDirty || tab.uri == null)
+            tab.hasContent && (tab.isDirty || tab.uri == null)
         }
         withContext(Dispatchers.IO) {
             if (dirtyTabs.isEmpty()) {
                 recoveryManager.clearSnapshot()
             } else {
                 val snapshots = dirtyTabs.map { tab ->
-                    val wrapped = if (HtmlCodec.looksLikeHtml(tab.html)) {
-                        tab.html
-                    } else {
-                        HtmlCodec.wrapEricaDocumentHtml(tab.html)
-                    }
                     RecoveryTabSnapshot(
                         title = tab.title,
-                        html = wrapped,
+                        html = tab.html,
                         uriString = tab.uri?.toString(),
                         protectionMode = when (tab.protectionMode ?: state.newFileMode) {
                             ProtectionMode.ORGANIZATION -> "organization"
@@ -330,6 +362,7 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 recoveryManager.saveSnapshot(snapshots)
             }
+            lastSavedRecoveryRevision.set(currentRev)
         }
     }
 
@@ -337,7 +370,7 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         recoveryDebounceJob?.cancel()
         recoveryDebounceJob = viewModelScope.launch {
             delay(4_000L)
-            saveRecoverySnapshotNow()
+            saveRecoverySnapshotNow(force = false)
         }
     }
 
@@ -402,7 +435,6 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        // Open the first available session file (if multiple, open sequentially via queue)
         uris.firstOrNull()?.let { first ->
             onOpenDocumentUri(Uri.parse(first))
         }
@@ -425,7 +457,7 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
     fun selectTab(index: Int) {
         resetIdleTimer()
         _uiState.update { state ->
-            if (index in state.tabs.indices) {
+            if (index in state.tabs.indices && index != state.activeTabIndex) {
                 state.copy(activeTabIndex = index)
             } else {
                 state
@@ -507,6 +539,7 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                 state.copy(tabs = updated, activeTabIndex = nextIdx)
             }
         }
+        markRecoveryDirty()
         updateSessionMetadata()
         scheduleRecoveryAutosave()
     }
@@ -516,39 +549,75 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
     fun onEditorDocumentChanged(
         tabId: String,
         bodyHtml: String,
-        plainText: String,
         line: Int,
         col: Int,
         markDirty: Boolean
     ) {
         resetIdleTimer()
-        val words = computeWordCount(plainText)
+        // Update HTML & cursor immediately without blocking the main thread on word counting.
         _uiState.update { state ->
             val idx = state.tabs.indexOfFirst { it.id == tabId }
             if (idx == -1) return@update state
+            val cur = state.tabs[idx]
+            val nextDirty = if (markDirty) true else cur.isDirty
+            if (cur.html == bodyHtml && cur.cursorLine == line && cur.cursorCol == col && cur.isDirty == nextDirty) {
+                return@update state
+            }
             val tabs = state.tabs.toMutableList()
-            val cur = tabs[idx]
             tabs[idx] = cur.copy(
                 html = bodyHtml,
-                plainText = plainText,
-                wordCount = words,
+                hasContent = bodyHtml.isNotEmpty(),
                 cursorLine = line,
                 cursorCol = col,
-                isDirty = if (markDirty) true else cur.isDirty
+                isDirty = nextDirty
             )
             state.copy(tabs = tabs)
         }
+
+        // Compute exact word count & content flag in Rust off the main thread.
+        analyzeJob?.cancel()
+        analyzeJob = viewModelScope.launch {
+            val stats = withContext(Dispatchers.Default) {
+                HtmlCodec.analyzeHtml(bodyHtml)
+            }
+            _uiState.update { state ->
+                val idx = state.tabs.indexOfFirst { it.id == tabId }
+                if (idx == -1) return@update state
+                val cur = state.tabs[idx]
+                if (cur.html != bodyHtml) return@update state
+                if (cur.wordCount == stats.wordCount && cur.hasContent == stats.hasContent) {
+                    return@update state
+                }
+                val tabs = state.tabs.toMutableList()
+                tabs[idx] = cur.copy(
+                    wordCount = stats.wordCount,
+                    hasContent = stats.hasContent
+                )
+                state.copy(tabs = tabs)
+            }
+        }
+
         if (markDirty) {
+            markRecoveryDirty()
             scheduleRecoveryAutosave()
         }
     }
 
     fun onFormatStateChanged(formatState: EditorFormatState, line: Int, col: Int) {
         _uiState.update { state ->
-            val tabs = state.tabs.toMutableList()
-            val idx = state.activeTabIndex.coerceIn(tabs.indices)
-            tabs[idx] = tabs[idx].copy(cursorLine = line, cursorCol = col)
-            state.copy(formatState = formatState, tabs = tabs)
+            val idx = state.activeTabIndex.coerceIn(state.tabs.indices)
+            val curTab = state.tabs[idx]
+            val sameFormat = state.formatState == formatState
+            val sameCursor = curTab.cursorLine == line && curTab.cursorCol == col
+            if (sameFormat && sameCursor) return@update state
+
+            if (sameCursor) {
+                state.copy(formatState = formatState)
+            } else {
+                val tabs = state.tabs.toMutableList()
+                tabs[idx] = curTab.copy(cursorLine = line, cursorCol = col)
+                state.copy(formatState = formatState, tabs = tabs)
+            }
         }
     }
 
@@ -560,7 +629,7 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
             tabs[idx] = cur.copy(
                 title = "Untitled",
                 html = "",
-                plainText = "",
+                hasContent = false,
                 uri = null,
                 protectionMode = null,
                 isDirty = false,
@@ -578,6 +647,7 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
         }
+        markRecoveryDirty()
         updateSessionMetadata()
         scheduleRecoveryAutosave()
     }
@@ -587,7 +657,7 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
     fun requestLockActiveFile() {
         resetIdleTimer()
         val tab = _uiState.value.activeTab
-        if (tab.uri == null && tab.plainText.isEmpty()) {
+        if (tab.uri == null && !tab.hasContent) {
             _uiState.update { it.copy(infoDialog = InfoDialogState("No File", "No file to lock.")) }
             return
         }
@@ -810,7 +880,7 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- File Open / Save / Image Encrypt & Decrypt ---
+    // --- File Open / Save / Image Encrypt & Decrypt (Rust FD Pipeline) ---
 
     fun onOpenDocumentUri(uri: Uri) {
         resetIdleTimer()
@@ -831,8 +901,8 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
                     val name = repository.queryDisplayName(uri)
-                    val inspection = repository.inspectFile(uri)
-                    name to inspection
+                    val mode = repository.inspectProtectionMode(uri)
+                    name to mode
                 }
             }
             result.onFailure { err ->
@@ -840,10 +910,10 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(infoDialog = InfoDialogState("Error", "Decryption failed: ${err.message}"))
                 }
-            }.onSuccess { (name, inspection) ->
-                when (inspection) {
-                    is DocumentOpenInspection.OrganizationFile -> {
-                        val tokens = vault.loadOrganizationTokens()
+            }.onSuccess { (name, mode) ->
+                when (mode) {
+                    ProtectionMode.ORGANIZATION -> {
+                        val tokens = withContext(Dispatchers.IO) { vault.loadOrganizationTokens() }
                         if (tokens == null) {
                             setBusy(false)
                             _uiState.update {
@@ -857,14 +927,21 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                             return@onSuccess
                         }
                         setBusy(true, "Decrypting organization document...")
-                        val decrypted = runCatching {
-                            withContext(Dispatchers.Default) {
-                                EricaCrypto.decryptOrganizationText(inspection.bytes, tokens)
+                        val opened = runCatching {
+                            withContext(Dispatchers.IO) {
+                                repository.openDocument(uri, ProtectionMode.ORGANIZATION, null, tokens)
                             }
                         }
                         setBusy(false)
-                        decrypted.onSuccess { html ->
-                            openTabWithContent(uri, name, html, ProtectionMode.ORGANIZATION)
+                        opened.onSuccess { doc ->
+                            openTabWithNativeDoc(
+                                uri = uri,
+                                title = name,
+                                safeBodyHtml = doc.sanitizedBodyHtml,
+                                wordCount = doc.wordCount,
+                                hasContent = doc.hasContent,
+                                mode = ProtectionMode.ORGANIZATION
+                            )
                         }.onFailure { err ->
                             _uiState.update {
                                 it.copy(
@@ -876,14 +953,13 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         }
                     }
-                    is DocumentOpenInspection.PasswordFile -> {
+                    ProtectionMode.PASSWORD -> {
                         setBusy(false)
                         _uiState.update {
                             it.copy(
                                 passwordPrompt = PasswordPromptAction.OpenDocument(
                                     uri = uri,
-                                    displayName = name,
-                                    cipherBytes = inspection.bytes
+                                    displayName = name
                                 )
                             )
                         }
@@ -949,19 +1025,21 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         resetIdleTimer()
         when (_uiState.value.newFileMode) {
             ProtectionMode.ORGANIZATION -> {
-                val tokens = vault.loadOrganizationTokens()
-                if (tokens == null) {
-                    _uiState.update {
-                        it.copy(
-                            infoDialog = InfoDialogState(
-                                "Encryption Mode",
-                                "Configure both organization tokens under Security > Configure Organization Tokens first."
+                viewModelScope.launch {
+                    val tokens = withContext(Dispatchers.IO) { vault.loadOrganizationTokens() }
+                    if (tokens == null) {
+                        _uiState.update {
+                            it.copy(
+                                infoDialog = InfoDialogState(
+                                    "Encryption Mode",
+                                    "Configure both organization tokens under Security > Configure Organization Tokens first."
+                                )
                             )
-                        )
+                        }
+                    } else {
+                        encryptImage(sourceImageUri, destEimgUri, ProtectionMode.ORGANIZATION, null, tokens)
                     }
-                    return
                 }
-                encryptImage(sourceImageUri, destEimgUri, ProtectionMode.ORGANIZATION, null, tokens)
             }
             ProtectionMode.PASSWORD -> {
                 _uiState.update {
@@ -978,8 +1056,8 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
                     val name = repository.queryDisplayName(sourceEimgUri)
-                    val bytes = repository.readBytes(sourceEimgUri)
-                    name to bytes
+                    val mode = repository.inspectProtectionMode(sourceEimgUri)
+                    name to mode
                 }
             }
             result.onFailure { err ->
@@ -987,9 +1065,9 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(infoDialog = InfoDialogState("Error", "Image decryption failed: ${err.message}"))
                 }
-            }.onSuccess { (name, bytes) ->
-                if (EricaCrypto.isOrganizationData(bytes)) {
-                    val tokens = vault.loadOrganizationTokens()
+            }.onSuccess { (name, mode) ->
+                if (mode == ProtectionMode.ORGANIZATION) {
+                    val tokens = withContext(Dispatchers.IO) { vault.loadOrganizationTokens() }
                     if (tokens == null) {
                         setBusy(false)
                         _uiState.update {
@@ -1002,14 +1080,20 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         return@onSuccess
                     }
-                    decryptImageToPendingSave(name, bytes, password = null, tokens = tokens)
+                    decryptImageToPendingSave(
+                        sourceUri = sourceEimgUri,
+                        sourceDisplayName = name,
+                        mode = ProtectionMode.ORGANIZATION,
+                        password = null,
+                        tokens = tokens
+                    )
                 } else {
                     setBusy(false)
                     _uiState.update {
                         it.copy(
                             passwordPrompt = PasswordPromptAction.DecryptImage(
-                                sourceDisplayName = name,
-                                cipherBytes = bytes
+                                sourceUri = sourceEimgUri,
+                                sourceDisplayName = name
                             )
                         )
                     }
@@ -1025,7 +1109,7 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
             setBusy(true, "Saving decrypted image...")
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    repository.writeBytes(destUri, pending.imageBytes)
+                    repository.writeTempFileToUriAndDelete(pending.tempFile, destUri)
                     repository.queryDisplayName(destUri)
                 }
             }
@@ -1046,7 +1130,11 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelPendingDecryptedImageSave() {
+        val pending = _uiState.value.pendingDecryptedImage
         _uiState.update { it.copy(pendingDecryptedImage = null) }
+        if (pending != null) {
+            viewModelScope.launch(Dispatchers.IO) { runCatching { pending.tempFile.delete() } }
+        }
     }
 
     fun submitPasswordPrompt(password: String) {
@@ -1058,13 +1146,20 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                 viewModelScope.launch {
                     setBusy(true, "Decrypting document...")
                     val result = runCatching {
-                        withContext(Dispatchers.Default) {
-                            EricaCrypto.decryptPasswordText(action.cipherBytes, password)
+                        withContext(Dispatchers.IO) {
+                            repository.openDocument(action.uri, ProtectionMode.PASSWORD, password, null)
                         }
                     }
                     setBusy(false)
-                    result.onSuccess { html ->
-                        openTabWithContent(action.uri, action.displayName, html, ProtectionMode.PASSWORD)
+                    result.onSuccess { doc ->
+                        openTabWithNativeDoc(
+                            uri = action.uri,
+                            title = action.displayName,
+                            safeBodyHtml = doc.sanitizedBodyHtml,
+                            wordCount = doc.wordCount,
+                            hasContent = doc.hasContent,
+                            mode = ProtectionMode.PASSWORD
+                        )
                     }.onFailure { err ->
                         _uiState.update {
                             it.copy(
@@ -1090,7 +1185,13 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                 encryptImage(action.sourceImageUri, action.destUri, ProtectionMode.PASSWORD, password, null)
             }
             is PasswordPromptAction.DecryptImage -> {
-                decryptImageToPendingSave(action.sourceDisplayName, action.cipherBytes, password = password, tokens = null)
+                decryptImageToPendingSave(
+                    sourceUri = action.sourceUri,
+                    sourceDisplayName = action.sourceDisplayName,
+                    mode = ProtectionMode.PASSWORD,
+                    password = password,
+                    tokens = null
+                )
             }
         }
     }
@@ -1135,13 +1236,12 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         closeAfterSave: Boolean,
         isSaveAs: Boolean
     ) {
-        val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
-        val documentHtml = HtmlCodec.wrapEricaDocumentHtml(tab.html)
+        val tabHtml = _uiState.value.tabs.firstOrNull { it.id == tabId }?.html ?: return
         viewModelScope.launch {
             setBusy(true, "Encrypting & saving...")
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    repository.writePasswordDocument(uri, documentHtml, password)
+                    repository.writePasswordDocument(uri, tabHtml, password)
                     repository.queryDisplayName(uri)
                 }
             }
@@ -1162,25 +1262,24 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun saveTabWithOrganization(uri: Uri, tabId: String, closeAfterSave: Boolean) {
-        val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
-        val tokens = vault.loadOrganizationTokens()
-        if (tokens == null) {
-            _uiState.update {
-                it.copy(
-                    infoDialog = InfoDialogState(
-                        "Organization Required",
-                        "Configure both organization tokens under Security > Configure Organization Tokens first."
-                    )
-                )
-            }
-            return
-        }
-        val documentHtml = HtmlCodec.wrapEricaDocumentHtml(tab.html)
+        val tabHtml = _uiState.value.tabs.firstOrNull { it.id == tabId }?.html ?: return
         viewModelScope.launch {
+            val tokens = withContext(Dispatchers.IO) { vault.loadOrganizationTokens() }
+            if (tokens == null) {
+                _uiState.update {
+                    it.copy(
+                        infoDialog = InfoDialogState(
+                            "Organization Required",
+                            "Configure both organization tokens under Security > Configure Organization Tokens first."
+                        )
+                    )
+                }
+                return@launch
+            }
             setBusy(true, "Encrypting with organization tokens...")
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    repository.writeOrganizationDocument(uri, documentHtml, tokens)
+                    repository.writeOrganizationDocument(uri, tabHtml, tokens)
                     repository.queryDisplayName(uri)
                 }
             }
@@ -1235,29 +1334,30 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun decryptImageToPendingSave(
+        sourceUri: Uri,
         sourceDisplayName: String,
-        cipherBytes: ByteArray,
+        mode: ProtectionMode,
         password: String?,
         tokens: OrganizationTokenPair?
     ) {
         viewModelScope.launch {
             setBusy(true, "Decrypting image...")
             val result = runCatching {
-                withContext(Dispatchers.Default) {
-                    repository.decryptImageBytes(cipherBytes, password, tokens)
+                withContext(Dispatchers.IO) {
+                    repository.decryptImageToTempFile(sourceUri, mode, password, tokens)
                 }
             }
             setBusy(false)
-            result.onSuccess { unpacked ->
+            result.onSuccess { tempResult ->
                 val stem = sourceDisplayName.substringBeforeLast('.', sourceDisplayName).ifBlank { "decrypted_image" }
-                val ext = unpacked.extension.ifBlank { ".png" }
+                val ext = tempResult.extension.ifBlank { ".png" }
                 val normalizedExt = if (ext.startsWith(".")) ext else ".$ext"
                 _uiState.update {
                     it.copy(
                         pendingDecryptedImage = PendingDecryptedImageSave(
                             suggestedFileName = "$stem$normalizedExt",
                             extension = normalizedExt,
-                            imageBytes = unpacked.imageBytes
+                            tempFile = tempResult.tempFile
                         )
                     )
                 }
@@ -1274,44 +1374,42 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun openTabWithContent(
+    private fun openTabWithNativeDoc(
         uri: Uri,
         title: String,
-        html: String,
+        safeBodyHtml: String,
+        wordCount: Int,
+        hasContent: Boolean,
         mode: ProtectionMode
     ) {
-        val safeBody = HtmlCodec.sanitizeForEditor(html)
-        val plain = HtmlCodec.htmlToPlainText(html)
-        val words = computeWordCount(plain)
         _uiState.update { state ->
             val current = state.activeTab
-            val reuseCurrent = current.uri == null && !current.isDirty && current.plainText.isEmpty() &&
-                !current.html.contains("<table", ignoreCase = true)
+            val reuseCurrent = current.uri == null && !current.isDirty && !current.hasContent
             if (reuseCurrent) {
                 val tabs = state.tabs.toMutableList()
                 val idx = state.activeTabIndex.coerceIn(tabs.indices)
                 tabs[idx] = current.copy(
                     title = title,
-                    html = safeBody,
-                    plainText = plain,
+                    html = safeBodyHtml,
+                    hasContent = hasContent,
                     uri = uri,
                     protectionMode = mode,
                     isDirty = false,
                     isReadOnly = false,
-                    wordCount = words,
+                    wordCount = wordCount,
                     loadGeneration = current.loadGeneration + 1
                 )
                 state.copy(tabs = tabs, statusMessage = "Opened: $title")
             } else {
                 val newTab = EditorTab(
                     title = title,
-                    html = safeBody,
-                    plainText = plain,
+                    html = safeBodyHtml,
+                    hasContent = hasContent,
                     uri = uri,
                     protectionMode = mode,
                     isDirty = false,
                     isReadOnly = false,
-                    wordCount = words,
+                    wordCount = wordCount,
                     loadGeneration = 1
                 )
                 val tabs = state.tabs + newTab
@@ -1350,6 +1448,7 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
             val label = if (isSaveAs) "Saved As: $title" else "Saved: $title"
             state.copy(tabs = updated, statusMessage = label)
         }
+        markRecoveryDirty()
         recordRecentFile(uri, title)
         updateSessionMetadata()
         scheduleRecoveryAutosave()
@@ -1359,12 +1458,6 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             _uiState.update { it.copy(pendingClearAfterSavePrompt = true) }
         }
-    }
-
-    private fun computeWordCount(text: String): Int {
-        if (text.isBlank()) return 0
-        return runCatching { EricaCrypto.countWords(text) }
-            .getOrDefault(text.trim().split(Regex("\\s+")).count { it.isNotEmpty() })
     }
 
     fun suggestEricaFilename(title: String): String {

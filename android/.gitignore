@@ -1,4 +1,11 @@
 local.properties
+keystore.properties
+signing/
+*.jks
+*.keystore
+*.p12
+*.pk8
+*.pem
 .gradle/
 .idea/
 *.iml

@@ -4,10 +4,13 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-mod crypto;
-mod organization;
 #[cfg(target_os = "android")]
 mod android_jni;
+mod crypto;
+mod html;
+mod image;
+mod organization;
+mod recovery;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INTERNAL_ERROR: u32 = 1359;
@@ -23,7 +26,7 @@ pub extern "C" fn erica_storage_abi_version() -> u32 {
 // Python str.isspace()/str.split() includes U+001C..U+001F in addition to
 // Unicode White_Space. All separators are BMP, so decoding surrogate pairs is
 // unnecessary: paired and unpaired surrogates are always non-whitespace.
-fn python_whitespace(unit: u16) -> bool {
+pub(crate) fn python_whitespace(unit: u16) -> bool {
     matches!(unit, 0x0009..=0x000d | 0x001c..=0x0020 | 0x0085 | 0x00a0 |
         0x1680 | 0x2000..=0x200a | 0x2028..=0x2029 | 0x202f | 0x205f | 0x3000)
 }

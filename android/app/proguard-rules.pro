@@ -2,3 +2,8 @@
 -keep class com.erica.secureeditor.crypto.EricaNativeBridge {
     native <methods>;
 }
+
+# Keep WebView @JavascriptInterface callbacks in R8 release builds
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

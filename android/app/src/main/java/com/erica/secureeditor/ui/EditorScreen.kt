@@ -27,31 +27,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.FormatAlignLeft
-import androidx.compose.material.icons.automirrored.filled.FormatAlignRight
-import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
-import androidx.compose.material.icons.automirrored.filled.Redo
-import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.BorderColor
-import androidx.compose.material.icons.filled.DarkMode
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.FormatAlignCenter
-import androidx.compose.material.icons.filled.FormatAlignJustify
-import androidx.compose.material.icons.filled.FormatBold
-import androidx.compose.material.icons.filled.FormatClear
-import androidx.compose.material.icons.filled.FormatColorFill
-import androidx.compose.material.icons.filled.FormatColorText
-import androidx.compose.material.icons.filled.FormatItalic
-import androidx.compose.material.icons.filled.FormatListNumbered
-import androidx.compose.material.icons.filled.FormatStrikethrough
-import androidx.compose.material.icons.filled.FormatUnderlined
-import androidx.compose.material.icons.filled.GridOn
-import androidx.compose.material.icons.filled.LightMode
-import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.TextFormat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -111,8 +90,9 @@ private enum class EditorModal {
 @Composable
 fun EditorScreen(
     state: EricaUiState,
+    remainingLockSecondsFlow: StateFlow<Int>,
     editorController: RichTextEditorController,
-    onDocumentChanged: (tabId: String, bodyHtml: String, plainText: String, line: Int, col: Int, isDirty: Boolean) -> Unit,
+    onDocumentChanged: (tabId: String, bodyHtml: String, line: Int, col: Int, isDirty: Boolean) -> Unit,
     onFormatStateChanged: (EditorFormatState, line: Int, col: Int) -> Unit,
     onLinkClicked: (String) -> Unit,
     onSecureCopyPayload: (plain: String, html: String, message: String) -> Unit,
@@ -222,24 +202,24 @@ fun EditorScreen(
                                 onClick = onNewTab
                             )
                             HeaderIconButton(
-                                icon = Icons.Default.FolderOpen,
+                                icon = EricaIcons.FolderOpen,
                                 contentDescription = "Open Encrypted",
                                 onClick = onOpenDocument
                             )
                             HeaderIconButton(
-                                icon = Icons.Default.Save,
+                                icon = EricaIcons.Save,
                                 contentDescription = "Save Encrypted",
                                 onClick = onSaveDocument
                             )
                             HeaderIconButton(
-                                icon = Icons.Default.TextFormat,
+                                icon = EricaIcons.TextFormat,
                                 contentDescription = "Toggle Formatting Toolbar",
                                 active = state.showFormatToolbar,
                                 onClick = onToggleFormatToolbar
                             )
                             if (isMedium) {
                                 HeaderIconButton(
-                                    icon = if (state.isDarkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                    icon = if (state.isDarkTheme) EricaIcons.LightMode else EricaIcons.DarkMode,
                                     contentDescription = "Toggle Theme",
                                     onClick = onToggleTheme
                                 )
@@ -345,7 +325,9 @@ fun EditorScreen(
 
             // 7. Bottom Status Bar (exact desktop QStatusBar: Ln/Col/Words | Mode | Lock countdown)
             StatusBar(
-                state = state,
+                activeTab = activeTab,
+                newFileMode = state.newFileMode,
+                remainingLockSecondsFlow = remainingLockSecondsFlow,
                 onClickTimer = { openMenu = ActiveMenu.TIMER }
             )
         }
@@ -861,10 +843,10 @@ private fun FormattingQuickToolbar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        ToolIconBtn(Icons.AutoMirrored.Filled.Undo, "Undo", enabled = !isReadOnly && formatState.canUndo) {
+        ToolIconBtn(EricaIcons.Undo, "Undo", enabled = !isReadOnly && formatState.canUndo) {
             editorController.undo()
         }
-        ToolIconBtn(Icons.AutoMirrored.Filled.Redo, "Redo", enabled = !isReadOnly && formatState.canRedo) {
+        ToolIconBtn(EricaIcons.Redo, "Redo", enabled = !isReadOnly && formatState.canRedo) {
             editorController.redo()
         }
         ToolbarDivider()
@@ -889,51 +871,51 @@ private fun FormattingQuickToolbar(
             onClick = { editorController.setFontSizePt((formatState.fontSizePt + 1f).coerceAtMost(200f)) }
         )
         ToolbarDivider()
-        ToolIconBtn(Icons.Default.FormatBold, "Bold", checked = formatState.bold, enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatBold, "Bold", checked = formatState.bold, enabled = !isReadOnly) {
             editorController.toggleBold()
         }
-        ToolIconBtn(Icons.Default.FormatItalic, "Italic", checked = formatState.italic, enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatItalic, "Italic", checked = formatState.italic, enabled = !isReadOnly) {
             editorController.toggleItalic()
         }
-        ToolIconBtn(Icons.Default.FormatUnderlined, "Underline", checked = formatState.underline, enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatUnderlined, "Underline", checked = formatState.underline, enabled = !isReadOnly) {
             editorController.toggleUnderline()
         }
-        ToolIconBtn(Icons.Default.FormatStrikethrough, "Strikethrough", checked = formatState.strikethrough, enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatStrikethrough, "Strikethrough", checked = formatState.strikethrough, enabled = !isReadOnly) {
             editorController.toggleStrikethrough()
         }
-        ToolIconBtn(Icons.Default.FormatColorText, "Text Color", enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatColorText, "Text Color", enabled = !isReadOnly) {
             onOpenModal(EditorModal.TEXT_COLOR)
         }
-        ToolIconBtn(Icons.Default.BorderColor, "Highlight", enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.BorderColor, "Highlight", enabled = !isReadOnly) {
             onOpenModal(EditorModal.HIGHLIGHT_COLOR)
         }
         ToolbarDivider()
-        ToolIconBtn(Icons.AutoMirrored.Filled.FormatAlignLeft, "Align Left", checked = formatState.alignment == "left", enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatAlignLeft, "Align Left", checked = formatState.alignment == "left", enabled = !isReadOnly) {
             editorController.setAlignment("left")
         }
-        ToolIconBtn(Icons.Default.FormatAlignCenter, "Center", checked = formatState.alignment == "center", enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatAlignCenter, "Center", checked = formatState.alignment == "center", enabled = !isReadOnly) {
             editorController.setAlignment("center")
         }
-        ToolIconBtn(Icons.AutoMirrored.Filled.FormatAlignRight, "Align Right", checked = formatState.alignment == "right", enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatAlignRight, "Align Right", checked = formatState.alignment == "right", enabled = !isReadOnly) {
             editorController.setAlignment("right")
         }
-        ToolIconBtn(Icons.Default.FormatAlignJustify, "Justify", checked = formatState.alignment == "justify", enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatAlignJustify, "Justify", checked = formatState.alignment == "justify", enabled = !isReadOnly) {
             editorController.setAlignment("justify")
         }
         ToolbarDivider()
-        ToolIconBtn(Icons.AutoMirrored.Filled.FormatListBulleted, "Bulleted List", enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatListBulleted, "Bulleted List", enabled = !isReadOnly) {
             editorController.toggleBulletList()
         }
-        ToolIconBtn(Icons.Default.FormatListNumbered, "Numbered List", enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatListNumbered, "Numbered List", enabled = !isReadOnly) {
             editorController.toggleNumberedList()
         }
-        ToolIconBtn(Icons.Default.Link, "Insert Link", enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.Link, "Insert Link", enabled = !isReadOnly) {
             onOpenModal(EditorModal.INSERT_LINK)
         }
-        ToolIconBtn(Icons.Default.GridOn, "Tables", checked = formatState.inTable, enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.GridOn, "Tables", checked = formatState.inTable, enabled = !isReadOnly) {
             onOpenModal(EditorModal.TABLES_MENU)
         }
-        ToolIconBtn(Icons.Default.FormatClear, "Clear Formatting", enabled = !isReadOnly) {
+        ToolIconBtn(EricaIcons.FormatClear, "Clear Formatting", enabled = !isReadOnly) {
             editorController.clearFormatting()
             onResetSize()
         }
@@ -977,7 +959,7 @@ private fun ContextualTableBar(
         ToolPillBtn("-Col", true) { editorController.deleteCurrentCol() }
         ToolPillBtn("Merge", formatState.canMerge) { editorController.mergeSelectedCells() }
         ToolPillBtn("Split", formatState.canSplit) { editorController.splitCurrentCell() }
-        ToolIconBtn(Icons.Default.FormatColorFill, "Cell Shading", enabled = true) {
+        ToolIconBtn(EricaIcons.FormatColorFill, "Cell Shading", enabled = true) {
             onOpenModal(EditorModal.CELL_BG_COLOR)
         }
         ToolPillBtn("Props", true) { onOpenModal(EditorModal.TABLE_PROPERTIES) }
@@ -1148,14 +1130,12 @@ private fun TabStrip(
 
 @Composable
 private fun StatusBar(
-    state: EricaUiState,
+    activeTab: com.erica.secureeditor.model.EditorTab,
+    newFileMode: ProtectionMode,
+    remainingLockSecondsFlow: StateFlow<Int>,
     onClickTimer: () -> Unit
 ) {
     val colors = LocalEricaColors.current
-    val tab = state.activeTab
-    val mins = state.remainingLockSeconds / 60
-    val secs = state.remainingLockSeconds % 60
-    val timerText = "⏱ %d:%02d".format(mins, secs)
 
     Surface(
         color = colors.chromeBg,
@@ -1172,12 +1152,12 @@ private fun StatusBar(
             ) {
                 val isWide = maxWidth >= 500.dp
                 val modeLabel = if (isWide) {
-                    if (state.newFileMode == ProtectionMode.ORGANIZATION) "New files: Organization"
+                    if (newFileMode == ProtectionMode.ORGANIZATION) "New files: Organization"
                     else "New files: Password"
                 } else {
-                    state.newFileMode.shortLabel
+                    newFileMode.shortLabel
                 }
-                val roBadge = if (tab.isReadOnly) " [RO]" else ""
+                val roBadge = if (activeTab.isReadOnly) " [RO]" else ""
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1185,7 +1165,7 @@ private fun StatusBar(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Ln ${tab.cursorLine}, Col ${tab.cursorCol} | Words: ${tab.wordCount}$roBadge",
+                        text = "Ln ${activeTab.cursorLine}, Col ${activeTab.cursorCol} | Words: ${activeTab.wordCount}$roBadge",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                         fontFamily = FontFamily.Monospace,
                         color = colors.chromeText,
@@ -1204,21 +1184,42 @@ private fun StatusBar(
                             color = colors.accent,
                             maxLines = 1
                         )
-                        Text(
-                            text = timerText,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                            fontFamily = FontFamily.Monospace,
-                            color = if (state.remainingLockSeconds <= 120) colors.error else colors.chromeText,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(3.dp))
-                                .clickable(onClick = onClickTimer)
-                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        LockTimerBadge(
+                            remainingLockSecondsFlow = remainingLockSecondsFlow,
+                            onClickTimer = onClickTimer
                         )
                     }
                 }
             }
         }
     }
+}
+
+/**
+ * Isolated 1Hz timer composable: only this single Text recomposes every second,
+ * keeping the rest of the editor tree completely idle on low-end devices.
+ */
+@Composable
+private fun LockTimerBadge(
+    remainingLockSecondsFlow: StateFlow<Int>,
+    onClickTimer: () -> Unit
+) {
+    val colors = LocalEricaColors.current
+    val remainingSeconds by remainingLockSecondsFlow.collectAsStateWithLifecycle()
+    val mins = remainingSeconds / 60
+    val secs = remainingSeconds % 60
+    val timerText = "⏱ %d:%02d".format(mins, secs)
+
+    Text(
+        text = timerText,
+        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+        fontFamily = FontFamily.Monospace,
+        color = if (remainingSeconds <= 120) colors.error else colors.chromeText,
+        modifier = Modifier
+            .clip(RoundedCornerShape(3.dp))
+            .clickable(onClick = onClickTimer)
+            .padding(horizontal = 4.dp, vertical = 1.dp)
+    )
 }
 
 @Composable

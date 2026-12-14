@@ -105,34 +105,46 @@
   let zoomPercent = 100;
   let lastRange = null;
   let lastCell = null;
+  let activeMarkedCell = null;
   let historyStack = [];
+  let historyChars = 0;
   let historyIndex = -1;
+  const MAX_HISTORY_ENTRIES = 40;
+  const MAX_HISTORY_CHARS = 2 * 1024 * 1024;
   let suppressNotify = false;
-  let inputTimer = null;
+  let historyTimer = null;
+  let docSyncTimer = null;
+  let pendingDirtySync = false;
+  let stateRafId = 0;
+  let lastStateJson = '';
 
   function bridge() {
     return window.EricaBridge || null;
   }
 
   function clearActiveCellMarker() {
-    const marked = editor.querySelectorAll('.erica-active-cell');
-    for (let i = 0; i < marked.length; i++) {
-      marked[i].classList.remove('erica-active-cell');
+    if (activeMarkedCell) {
+      activeMarkedCell.classList.remove('erica-active-cell');
+      if (!activeMarkedCell.getAttribute('class')) {
+        activeMarkedCell.removeAttribute('class');
+      }
+      activeMarkedCell = null;
     }
   }
 
+  // Zero-clone export: temporarily clears the single tracked active-cell highlight
+  // instead of deep-cloning the entire document DOM tree on every edit.
   function cleanHtmlForExport() {
-    const clone = editor.cloneNode(true);
-    const marked = clone.querySelectorAll('.erica-active-cell');
-    for (let i = 0; i < marked.length; i++) {
-      marked[i].classList.remove('erica-active-cell');
-      if (!marked[i].getAttribute('class')) marked[i].removeAttribute('class');
+    const marked = activeMarkedCell;
+    if (marked) {
+      marked.classList.remove('erica-active-cell');
+      if (!marked.getAttribute('class')) marked.removeAttribute('class');
     }
-    return clone.innerHTML;
-  }
-
-  function getPlainText() {
-    return (editor.innerText || '').replace(/\r\n/g, '\n').replace(/\u200B/g, '');
+    const html = editor.innerHTML;
+    if (marked && editor.contains(marked)) {
+      marked.classList.add('erica-active-cell');
+    }
+    return html;
   }
 
   function pushHistory(force) {
@@ -141,11 +153,15 @@
       return;
     }
     if (historyIndex < historyStack.length - 1) {
-      historyStack = historyStack.slice(0, historyIndex + 1);
+      for (let i = historyIndex + 1; i < historyStack.length; i++) {
+        historyChars -= historyStack[i].length;
+      }
+      historyStack.length = historyIndex + 1;
     }
     historyStack.push(snap);
-    if (historyStack.length > 80) {
-      historyStack.shift();
+    historyChars += snap.length;
+    while (historyStack.length > 1 && (historyStack.length > MAX_HISTORY_ENTRIES || historyChars > MAX_HISTORY_CHARS)) {
+      historyChars -= historyStack.shift().length;
     }
     historyIndex = historyStack.length - 1;
   }
@@ -257,36 +273,87 @@
   }
 
   function updateActiveCellVisual() {
-    clearActiveCellMarker();
     const cell = getCurrentCell();
+    if (cell === activeMarkedCell) return;
+    clearActiveCellMarker();
     if (cell) {
       cell.classList.add('erica-active-cell');
+      activeMarkedCell = cell;
     }
   }
 
+  const BLOCK_TAGS = { P: 1, DIV: 1, LI: 1, TR: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1 };
+
+  // Zero-reflow O(n) DOM walker for cursor Line/Col: never clones DOM, never appends
+  // offscreen nodes to document.body, and never triggers synchronous `innerText` layout reflow.
   function computeLineAndCol() {
     try {
       const sel = window.getSelection();
       if (!sel || sel.rangeCount === 0) return { line: 1, col: 1 };
       const r = sel.getRangeAt(0);
       if (!editor.contains(r.startContainer)) return { line: 1, col: 1 };
-      const pre = document.createRange();
-      pre.selectNodeContents(editor);
-      pre.setEnd(r.startContainer, r.startOffset);
-      const frag = pre.cloneContents();
-      const tmp = document.createElement('div');
-      tmp.style.position = 'fixed';
-      tmp.style.left = '-99999px';
-      tmp.style.whiteSpace = 'pre-wrap';
-      tmp.appendChild(frag);
-      document.body.appendChild(tmp);
-      const text = (tmp.innerText || '').replace(/\r\n/g, '\n');
-      document.body.removeChild(tmp);
-      const lines = text.split('\n');
-      return {
-        line: Math.max(1, lines.length),
-        col: (lines[lines.length - 1] || '').length + 1
-      };
+
+      let line = 1;
+      let col = 1;
+      let reached = false;
+      const targetNode = r.startContainer;
+      const targetOffset = r.startOffset;
+
+      function scanText(str, endIdx) {
+        const limit = endIdx < 0 ? str.length : Math.min(endIdx, str.length);
+        for (let i = 0; i < limit; i++) {
+          const code = str.charCodeAt(i);
+          if (code === 10) {
+            line++;
+            col = 1;
+          } else if (code !== 13 && code !== 0x200B) {
+            col++;
+          }
+        }
+      }
+
+      function walk(node, isRoot) {
+        if (reached) return;
+        if (node === targetNode) {
+          if (node.nodeType === 3) {
+            scanText(node.nodeValue || '', targetOffset);
+            reached = true;
+            return;
+          }
+          const children = node.childNodes;
+          const stop = Math.min(targetOffset, children.length);
+          for (let i = 0; i < stop; i++) {
+            walk(children[i], false);
+            if (reached) return;
+          }
+          reached = true;
+          return;
+        }
+        if (node.nodeType === 3) {
+          scanText(node.nodeValue || '', -1);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const tag = node.tagName;
+        if (tag === 'BR') {
+          line++;
+          col = 1;
+          return;
+        }
+        const isBlock = !isRoot && !!BLOCK_TAGS[tag];
+        const children = node.childNodes;
+        for (let i = 0; i < children.length; i++) {
+          walk(children[i], false);
+          if (reached) return;
+        }
+        if (isBlock) {
+          line++;
+          col = 1;
+        }
+      }
+
+      walk(editor, true);
+      return { line: line, col: col };
     } catch (e) {
       return { line: 1, col: 1 };
     }
@@ -422,7 +489,7 @@
       }
     }
 
-    b.onFormatStateChanged(JSON.stringify({
+    const payloadJson = JSON.stringify({
       line: lc.line,
       col: lc.col,
       bold: bold,
@@ -446,16 +513,43 @@
       tablePaddingPx: tablePaddingPx,
       tableWidthPct: tableWidthPct,
       tableHasHeader: tableHasHeader
-    }));
+    });
+    if (payloadJson !== lastStateJson) {
+      lastStateJson = payloadJson;
+      b.onFormatStateChanged(payloadJson);
+    }
+  }
+
+  function scheduleNotifyState() {
+    if (stateRafId) return;
+    stateRafId = window.requestAnimationFrame(function() {
+      stateRafId = 0;
+      notifyState();
+    });
   }
 
   function notifyDocumentChanged(isDirty) {
     if (suppressNotify) return;
     const b = bridge();
     if (!b) return;
+    if (docSyncTimer) {
+      clearTimeout(docSyncTimer);
+      docSyncTimer = null;
+    }
+    pendingDirtySync = false;
     const lc = computeLineAndCol();
-    b.onDocumentChanged(currentTabId, cleanHtmlForExport(), getPlainText(), lc.line, lc.col, !!isDirty);
-    notifyState();
+    b.onDocumentChanged(currentTabId, cleanHtmlForExport(), lc.line, lc.col, !!isDirty);
+    scheduleNotifyState();
+  }
+
+  function scheduleDocumentSync(isDirty) {
+    if (suppressNotify) return;
+    if (isDirty) pendingDirtySync = true;
+    if (docSyncTimer) clearTimeout(docSyncTimer);
+    docSyncTimer = setTimeout(function() {
+      docSyncTimer = null;
+      notifyDocumentChanged(pendingDirtySync);
+    }, 180);
   }
 
   function commitMutation() {
@@ -530,21 +624,23 @@
   // Event listeners
   editor.addEventListener('input', function() {
     saveSelection();
-    if (inputTimer) clearTimeout(inputTimer);
-    inputTimer = setTimeout(function() {
+    if (historyTimer) clearTimeout(historyTimer);
+    historyTimer = setTimeout(function() {
+      historyTimer = null;
       pushHistory(false);
     }, 350);
-    notifyDocumentChanged(true);
+    scheduleDocumentSync(true);
+    scheduleNotifyState();
   });
 
   document.addEventListener('selectionchange', function() {
     saveSelection();
-    notifyState();
+    scheduleNotifyState();
   });
 
   editor.addEventListener('click', function(e) {
     saveSelection();
-    notifyState();
+    scheduleNotifyState();
     const anchor = findAncestor(e.target, ['A']);
     if (anchor && anchor.getAttribute('href')) {
       e.preventDefault();
@@ -598,16 +694,23 @@
   // Public API exposed to Kotlin
   window.EricaEditor = {
     loadDocument: function(tabId, bodyHtml, readOnly) {
+      if (docSyncTimer) { clearTimeout(docSyncTimer); docSyncTimer = null; }
+      if (historyTimer) { clearTimeout(historyTimer); historyTimer = null; }
+      pendingDirtySync = false;
       suppressNotify = true;
       currentTabId = tabId || '';
       isReadOnly = !!readOnly;
       editor.contentEditable = isReadOnly ? 'false' : 'true';
+      activeMarkedCell = null;
       editor.innerHTML = bodyHtml || '';
       ensureVisibleTableBorders();
       lastRange = null;
       lastCell = null;
-      historyStack = [cleanHtmlForExport()];
+      const initialSnap = cleanHtmlForExport();
+      historyStack = [initialSnap];
+      historyChars = initialSnap.length;
       historyIndex = 0;
+      lastStateJson = '';
       suppressNotify = false;
       notifyState();
     },
@@ -615,6 +718,7 @@
     setReadOnly: function(readOnly) {
       isReadOnly = !!readOnly;
       editor.contentEditable = isReadOnly ? 'false' : 'true';
+      lastStateJson = '';
       notifyState();
     },
 
@@ -630,8 +734,19 @@
     flushDocument: function() {
       const b = bridge();
       if (!b) return;
+      if (docSyncTimer) {
+        clearTimeout(docSyncTimer);
+        docSyncTimer = null;
+      }
+      if (historyTimer) {
+        clearTimeout(historyTimer);
+        historyTimer = null;
+        pushHistory(false);
+      }
+      const wasDirty = pendingDirtySync;
+      pendingDirtySync = false;
       const lc = computeLineAndCol();
-      b.onDocumentFlushed(currentTabId, cleanHtmlForExport(), getPlainText(), lc.line, lc.col);
+      b.onDocumentFlushed(currentTabId, cleanHtmlForExport(), lc.line, lc.col, wasDirty);
     },
 
     undo: function() {
@@ -710,21 +825,27 @@
     },
 
     secureClear: function() {
-      const len = getPlainText().length;
+      if (docSyncTimer) { clearTimeout(docSyncTimer); docSyncTimer = null; }
+      if (historyTimer) { clearTimeout(historyTimer); historyTimer = null; }
+      pendingDirtySync = false;
+      const len = (editor.textContent || '').length;
       if (len > 0) {
         editor.textContent = '0'.repeat(Math.min(len, 4096));
       }
       setTimeout(function() {
         suppressNotify = true;
+        activeMarkedCell = null;
         editor.innerHTML = '';
         lastRange = null;
         lastCell = null;
         historyStack = [''];
+        historyChars = 0;
         historyIndex = 0;
+        lastStateJson = '';
         suppressNotify = false;
         const b = bridge();
         if (b) {
-          b.onDocumentChanged(currentTabId, '', '', 1, 1, false);
+          b.onDocumentChanged(currentTabId, '', 1, 1, false);
         }
         notifyState();
       }, 100);

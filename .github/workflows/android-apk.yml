@@ -115,13 +115,43 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-
 
+      - name: Decode Android release keystore (if configured)
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/winterarc-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            chmod 600 "$KEYSTORE_FILE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Production release signing configured."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not configured; falling back to debug APK."
+          fi
+
       - name: Run unit tests and build Android APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          ./gradlew testDebugUnitTest assembleDebug --no-daemon
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            ./gradlew testDebugUnitTest assembleRelease --no-daemon
+          else
+            ./gradlew testDebugUnitTest assembleDebug --no-daemon
+          fi
 
       - name: Prepare versioned APK and checksum
         id: meta
@@ -137,13 +167,25 @@ jobs:
           APK_NAME="EricaSecureTextEditor-${VERSION_NAME}.apk"
 
           mkdir -p dist-android
-          cp android/app/build/outputs/apk/debug/app-debug.apk "dist-android/${APK_NAME}"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk "dist-android/${APK_NAME}"
+            BUILD_KIND="Production Release (R8 minified, signed by winterarc.asia)"
+            SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+            APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner | sort -V | tail -n1)"
+            if [ -n "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --print-certs "dist-android/${APK_NAME}"
+            fi
+          else
+            cp android/app/build/outputs/apk/debug/app-debug.apk "dist-android/${APK_NAME}"
+            BUILD_KIND="Debug (add ANDROID_KEYSTORE_* repo secrets to publish signed production release APKs)"
+          fi
           (cd dist-android && sha256sum "${APK_NAME}" > SHA256SUMS-android.txt)
 
           echo "version=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_kind=${BUILD_KIND}" >> "$GITHUB_OUTPUT"
 
       - name: Upload APK as workflow artifact
         uses: actions/upload-artifact@v4
@@ -180,8 +222,11 @@ jobs:
           cat > dist-android/RELEASE_NOTES.md <<EOF
           Automated Android APK build from commit \`${SHORT_SHA}\` on \`main\`.
 
+          ### Build
+          - **Variant**: ${{ steps.meta.outputs.build_kind }}
+
           ### Downloads
-          - **\`${APK_NAME}\`** — Universal Android APK (\`arm64-v8a\`, \`x86_64\`, \`armeabi-v7a\`) with Rust \`erica_storage\` native crypto.
+          - **\`${APK_NAME}\`** — Universal Android APK (\`arm64-v8a\`, \`x86_64\`, \`armeabi-v7a\`) with Rust \`erica_storage\` native crypto, HTML engine, image pipeline, and recovery store.
           - **\`SHA256SUMS-android.txt\`** — SHA-256 checksum for verification.
 
           > Previous \`android-*\` releases are automatically removed when a new build is published.
