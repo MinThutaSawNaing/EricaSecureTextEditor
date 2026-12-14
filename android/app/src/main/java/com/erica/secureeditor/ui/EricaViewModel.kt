@@ -1,8 +1,11 @@
 package com.erica.secureeditor.ui
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.erica.secureeditor.crypto.EricaCrypto
@@ -11,9 +14,11 @@ import com.erica.secureeditor.crypto.OrganizationTokenPair
 import com.erica.secureeditor.data.DocumentOpenInspection
 import com.erica.secureeditor.data.DocumentRepository
 import com.erica.secureeditor.data.RecoveryManager
+import com.erica.secureeditor.model.EditorFormatState
 import com.erica.secureeditor.model.EditorTab
 import com.erica.secureeditor.model.HtmlCodec
 import com.erica.secureeditor.model.ProtectionMode
+import com.erica.secureeditor.model.RecentFileEntry
 import com.erica.secureeditor.model.RecoveryTabSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,36 +27,92 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
 sealed class PasswordPromptAction {
     data class OpenDocument(val uri: Uri, val displayName: String, val cipherBytes: ByteArray) : PasswordPromptAction()
-    data class SaveDocument(val uri: Uri, val tabId: String, val isSaveAs: Boolean) : PasswordPromptAction()
+    data class SaveDocument(
+        val uri: Uri,
+        val tabId: String,
+        val isSaveAs: Boolean,
+        val requireConfirmation: Boolean,
+        val closeTabAfterSave: Boolean = false
+    ) : PasswordPromptAction()
     data class EncryptImage(val sourceImageUri: Uri, val destUri: Uri) : PasswordPromptAction()
-    data class DecryptImage(val sourceEimgUri: Uri, val cipherBytes: ByteArray, val destUri: Uri) : PasswordPromptAction()
+    data class DecryptImage(val sourceDisplayName: String, val cipherBytes: ByteArray) : PasswordPromptAction()
 }
+
+data class PendingDecryptedImageSave(
+    val suggestedFileName: String,
+    val extension: String,
+    val imageBytes: ByteArray
+)
+
+data class PendingCloseTabPrompt(
+    val tabIndex: Int,
+    val tabId: String,
+    val title: String
+)
+
+data class ConfirmDialogState(
+    val title: String,
+    val message: String,
+    val confirmLabel: String = "Yes",
+    val dismissLabel: String = "No",
+    val isDestructive: Boolean = false,
+    val onConfirm: () -> Unit
+)
+
+data class InfoDialogState(
+    val title: String,
+    val message: String
+)
 
 data class EricaUiState(
     val tabs: List<EditorTab> = listOf(EditorTab()),
     val activeTabIndex: Int = 0,
+    val formatState: EditorFormatState = EditorFormatState(),
     val newFileMode: ProtectionMode = ProtectionMode.PASSWORD,
     val isOrgEnrolled: Boolean = false,
     val isDarkTheme: Boolean = true,
     val isScreenProtected: Boolean = true,
-    val editorFontSizeSp: Float = 15f,
+    val showFormatToolbar: Boolean = true,
+    val zoomPercent: Int = 100,
+    val timeoutSeconds: Int = 3600,
+    val remainingLockSeconds: Int = 3600,
+    val autoLockTriggered: Boolean = false,
+    val recentFiles: List<RecentFileEntry> = emptyList(),
     val isBusy: Boolean = false,
     val busyMessage: String = "",
     val statusMessage: String? = null,
     val showOrgDialog: Boolean = false,
+    val showAboutDialog: Boolean = false,
     val passwordPrompt: PasswordPromptAction? = null,
-    val pendingRecoveryTabs: List<RecoveryTabSnapshot> = emptyList()
+    val pendingRecoveryTabs: List<RecoveryTabSnapshot> = emptyList(),
+    val pendingCloseTab: PendingCloseTabPrompt? = null,
+    val pendingSaveAsForCloseTabId: String? = null,
+    val pendingDecryptedImage: PendingDecryptedImageSave? = null,
+    val pendingClearAfterSavePrompt: Boolean = false,
+    val confirmDialog: ConfirmDialogState? = null,
+    val infoDialog: InfoDialogState? = null
 ) {
     val activeTab: EditorTab
         get() = tabs.getOrElse(activeTabIndex) { tabs.first() }
 }
 
 class EricaViewModel(application: Application) : AndroidViewModel(application) {
+    companion object {
+        private const val RECENT_FILES_LIMIT = 10
+        private const val CLIPBOARD_CLEAR_MS = 5 * 60 * 1000L // 5 minutes matching desktop
+        private const val RECOVERY_AUTOSAVE_INTERVAL_MS = 60 * 1000L // 60 seconds matching desktop
+        private const val DEFAULT_TIMEOUT_SECONDS = 3600 // 60 minutes matching desktop
+    }
+
+    private val appContext = application.applicationContext
     private val prefs = application.getSharedPreferences("erica_ui_prefs", Context.MODE_PRIVATE)
     private val vault = KeystoreTokenVault(application)
     private val repository = DocumentRepository(application)
@@ -67,16 +128,123 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
             },
             isDarkTheme = prefs.getBoolean("dark_theme", true),
             isScreenProtected = prefs.getBoolean("screen_protected", true),
-            editorFontSizeSp = prefs.getFloat("font_size_sp", 15f)
+            showFormatToolbar = prefs.getBoolean("show_format_toolbar", true),
+            zoomPercent = prefs.getInt("zoom_percent", 100).coerceIn(60, 240),
+            timeoutSeconds = prefs.getInt("idle_timeout_seconds", DEFAULT_TIMEOUT_SECONDS),
+            remainingLockSeconds = prefs.getInt("idle_timeout_seconds", DEFAULT_TIMEOUT_SECONDS),
+            recentFiles = loadRecentFilesFromPrefs()
         )
     )
     val uiState: StateFlow<EricaUiState> = _uiState.asStateFlow()
 
-    private var recoveryAutosaveJob: Job? = null
+    private var recoveryDebounceJob: Job? = null
+    private var clipboardClearJob: Job? = null
+    private var idleTimerJob: Job? = null
+    private var periodicRecoveryJob: Job? = null
 
     init {
         checkRecoverySnapshot()
+        startIdleLockTimer()
+        startPeriodicRecoveryTimer()
     }
+
+    // --- Timers (Idle Auto-Lock & 60s Recovery & 5-min Clipboard Clear) ---
+
+    private fun startIdleLockTimer() {
+        idleTimerJob?.cancel()
+        idleTimerJob = viewModelScope.launch {
+            while (isActive) {
+                delay(1_000L)
+                val cur = _uiState.value
+                if (cur.isBusy || cur.autoLockTriggered) continue
+                val next = cur.remainingLockSeconds - 1
+                if (next <= 0) {
+                    saveRecoverySnapshotNow()
+                    _uiState.update {
+                        it.copy(
+                            remainingLockSeconds = 0,
+                            autoLockTriggered = true
+                        )
+                    }
+                    break
+                } else {
+                    _uiState.update { it.copy(remainingLockSeconds = next) }
+                }
+            }
+        }
+    }
+
+    private fun startPeriodicRecoveryTimer() {
+        periodicRecoveryJob?.cancel()
+        periodicRecoveryJob = viewModelScope.launch {
+            while (isActive) {
+                delay(RECOVERY_AUTOSAVE_INTERVAL_MS)
+                saveRecoverySnapshotNow()
+            }
+        }
+    }
+
+    fun resetIdleTimer() {
+        _uiState.update { state ->
+            if (state.autoLockTriggered) state
+            else state.copy(remainingLockSeconds = state.timeoutSeconds)
+        }
+    }
+
+    fun setIdleTimeoutSeconds(seconds: Int) {
+        val clamped = seconds.coerceIn(60, 7200)
+        prefs.edit().putInt("idle_timeout_seconds", clamped).apply()
+        _uiState.update {
+            it.copy(
+                timeoutSeconds = clamped,
+                remainingLockSeconds = clamped,
+                infoDialog = InfoDialogState("Timer", "Auto-lock set to ${clamped / 60} min.")
+            )
+        }
+    }
+
+    fun performSecureCopy(plain: String, html: String, feedbackMessage: String) {
+        resetIdleTimer()
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (clipboard != null) {
+            val clip = ClipData.newHtmlText("Erica Secure Text", plain, html)
+            clipboard.setPrimaryClip(clip)
+        }
+        clipboardClearJob?.cancel()
+        clipboardClearJob = viewModelScope.launch {
+            delay(CLIPBOARD_CLEAR_MS)
+            clearSystemClipboard()
+            _uiState.update {
+                it.copy(statusMessage = "Clipboard cleared.")
+            }
+        }
+        _uiState.update { it.copy(statusMessage = feedbackMessage) }
+    }
+
+    private fun clearSystemClipboard() {
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                clipboard.clearPrimaryClip()
+            } else {
+                clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+            }
+        }
+    }
+
+    fun readClipboardForPaste(): Pair<String, String?> {
+        resetIdleTimer()
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return "" to null
+        val clip = clipboard.primaryClip ?: return "" to null
+        if (clip.itemCount == 0) return "" to null
+        val item = clip.getItemAt(0)
+        val plain = item.coerceToText(appContext)?.toString().orEmpty()
+        val html = item.htmlText
+        return plain to html
+    }
+
+    // --- Recovery & Session Persistence ---
 
     private fun checkRecoverySnapshot() {
         viewModelScope.launch {
@@ -94,12 +262,20 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         if (snapshots.isEmpty()) return
         val restoredTabs = snapshots.map { snap ->
             val plain = HtmlCodec.htmlToPlainText(snap.html)
+            val mode = when (snap.protectionMode) {
+                "organization" -> ProtectionMode.ORGANIZATION
+                "password" -> ProtectionMode.PASSWORD
+                else -> null
+            }
             EditorTab(
                 title = snap.title,
-                content = plain,
+                html = snap.html,
+                plainText = plain,
                 uri = snap.uriString?.let(Uri::parse),
+                protectionMode = mode,
                 isDirty = true,
-                wordCount = runCatching { EricaCrypto.countWords(plain) }.getOrDefault(0)
+                wordCount = computeWordCount(plain),
+                loadGeneration = 1
             )
         }
         _uiState.update {
@@ -107,10 +283,11 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                 tabs = restoredTabs,
                 activeTabIndex = 0,
                 pendingRecoveryTabs = emptyList(),
-                statusMessage = "Restored ${restoredTabs.size} tab(s) from encrypted recovery snapshot."
+                statusMessage = "Recovered unsaved workspace."
             )
         }
         viewModelScope.launch(Dispatchers.IO) { recoveryManager.clearSnapshot() }
+        scheduleRecoveryAutosave()
     }
 
     fun discardRecoverySnapshot() {
@@ -118,53 +295,379 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) { recoveryManager.clearSnapshot() }
     }
 
+    fun onAppBackgrounded() {
+        updateSessionMetadata()
+        viewModelScope.launch {
+            saveRecoverySnapshotNow()
+        }
+    }
+
+    private suspend fun saveRecoverySnapshotNow() {
+        val state = _uiState.value
+        val dirtyTabs = state.tabs.filter { tab ->
+            (tab.plainText.isNotBlank() || tab.html.contains("<table", ignoreCase = true)) &&
+                (tab.isDirty || tab.uri == null)
+        }
+        withContext(Dispatchers.IO) {
+            if (dirtyTabs.isEmpty()) {
+                recoveryManager.clearSnapshot()
+            } else {
+                val snapshots = dirtyTabs.map { tab ->
+                    val wrapped = if (HtmlCodec.looksLikeHtml(tab.html)) {
+                        tab.html
+                    } else {
+                        HtmlCodec.wrapEricaDocumentHtml(tab.html)
+                    }
+                    RecoveryTabSnapshot(
+                        title = tab.title,
+                        html = wrapped,
+                        uriString = tab.uri?.toString(),
+                        protectionMode = when (tab.protectionMode ?: state.newFileMode) {
+                            ProtectionMode.ORGANIZATION -> "organization"
+                            ProtectionMode.PASSWORD -> "password"
+                        }
+                    )
+                }
+                recoveryManager.saveSnapshot(snapshots)
+            }
+        }
+    }
+
+    private fun scheduleRecoveryAutosave() {
+        recoveryDebounceJob?.cancel()
+        recoveryDebounceJob = viewModelScope.launch {
+            delay(4_000L)
+            saveRecoverySnapshotNow()
+        }
+    }
+
+    private fun loadRecentFilesFromPrefs(): List<RecentFileEntry> {
+        val raw = prefs.getString("recent_files_json", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val uri = obj.optString("uri")
+                    val name = obj.optString("name")
+                    if (uri.isNotBlank() && name.isNotBlank()) {
+                        add(RecentFileEntry(uri, name))
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun recordRecentFile(uri: Uri, displayName: String) {
+        val uriStr = uri.toString()
+        val updated = buildList {
+            add(RecentFileEntry(uriStr, displayName))
+            _uiState.value.recentFiles
+                .filter { it.uriString != uriStr }
+                .take(RECENT_FILES_LIMIT - 1)
+                .forEach { add(it) }
+        }
+        val arr = JSONArray()
+        updated.forEach { entry ->
+            arr.put(JSONObject().apply {
+                put("uri", entry.uriString)
+                put("name", entry.displayName)
+            })
+        }
+        prefs.edit().putString("recent_files_json", arr.toString()).apply()
+        _uiState.update { it.copy(recentFiles = updated) }
+    }
+
+    private fun updateSessionMetadata() {
+        val uris = _uiState.value.tabs.mapNotNull { it.uri?.toString() }.distinct()
+        val arr = JSONArray()
+        uris.forEach { arr.put(it) }
+        prefs.edit().putString("last_session_uris_json", arr.toString()).apply()
+    }
+
+    fun reopenLastSession() {
+        resetIdleTimer()
+        val raw = prefs.getString("last_session_uris_json", null)
+        val uris = runCatching {
+            if (raw == null) emptyList()
+            else {
+                val arr = JSONArray(raw)
+                List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+            }
+        }.getOrDefault(emptyList())
+
+        if (uris.isEmpty()) {
+            _uiState.update {
+                it.copy(infoDialog = InfoDialogState("Last Session", "No previous session files were found."))
+            }
+            return
+        }
+        // Open the first available session file (if multiple, open sequentially via queue)
+        uris.firstOrNull()?.let { first ->
+            onOpenDocumentUri(Uri.parse(first))
+        }
+    }
+
+    // --- Tab Management ---
+
     fun newTab() {
+        resetIdleTimer()
         _uiState.update { state ->
-            val updated = state.tabs + EditorTab(title = "Untitled ${state.tabs.size + 1}")
-            state.copy(tabs = updated, activeTabIndex = updated.lastIndex)
+            val updated = state.tabs + EditorTab(title = "Untitled", loadGeneration = 1)
+            state.copy(
+                tabs = updated,
+                activeTabIndex = updated.lastIndex,
+                statusMessage = "New file started"
+            )
         }
     }
 
     fun selectTab(index: Int) {
+        resetIdleTimer()
         _uiState.update { state ->
-            if (index in state.tabs.indices) state.copy(activeTabIndex = index) else state
+            if (index in state.tabs.indices) {
+                state.copy(activeTabIndex = index)
+            } else {
+                state
+            }
         }
     }
 
-    fun closeTab(index: Int) {
-        _uiState.update { state ->
-            if (state.tabs.size <= 1) {
-                state.copy(tabs = listOf(EditorTab()), activeTabIndex = 0)
-            } else {
-                val updated = state.tabs.toMutableList().apply { removeAt(index) }
-                val nextIndex = state.activeTabIndex.coerceAtMost(updated.lastIndex)
-                state.copy(tabs = updated, activeTabIndex = nextIndex)
+    fun requestCloseTab(index: Int) {
+        resetIdleTimer()
+        val state = _uiState.value
+        val tab = state.tabs.getOrNull(index) ?: return
+        if (tab.isDirty) {
+            _uiState.update {
+                it.copy(
+                    pendingCloseTab = PendingCloseTabPrompt(
+                        tabIndex = index,
+                        tabId = tab.id,
+                        title = tab.title
+                    )
+                )
+            }
+        } else {
+            forceCloseTabById(tab.id)
+        }
+    }
+
+    fun dismissCloseTabPrompt() {
+        _uiState.update { it.copy(pendingCloseTab = null, pendingSaveAsForCloseTabId = null) }
+    }
+
+    fun discardAndClosePendingTab() {
+        val pending = _uiState.value.pendingCloseTab ?: return
+        _uiState.update { it.copy(pendingCloseTab = null) }
+        forceCloseTabById(pending.tabId)
+    }
+
+    fun saveAndClosePendingTab(onNeedSaveAs: (suggestedName: String) -> Unit) {
+        val pending = _uiState.value.pendingCloseTab ?: return
+        val tab = _uiState.value.tabs.firstOrNull { it.id == pending.tabId } ?: return
+        _uiState.update { it.copy(pendingCloseTab = null) }
+
+        val existingUri = tab.uri
+        if (existingUri == null) {
+            _uiState.update { it.copy(pendingSaveAsForCloseTabId = tab.id) }
+            onNeedSaveAs(suggestEricaFilename(tab.title))
+        } else {
+            val mode = tab.protectionMode ?: _uiState.value.newFileMode
+            when (mode) {
+                ProtectionMode.ORGANIZATION -> saveTabWithOrganization(existingUri, tab.id, closeAfterSave = true)
+                ProtectionMode.PASSWORD -> {
+                    _uiState.update {
+                        it.copy(
+                            passwordPrompt = PasswordPromptAction.SaveDocument(
+                                uri = existingUri,
+                                tabId = tab.id,
+                                isSaveAs = false,
+                                requireConfirmation = true,
+                                closeTabAfterSave = true
+                            )
+                        )
+                    }
+                }
             }
         }
+    }
+
+    private fun forceCloseTabById(tabId: String) {
+        _uiState.update { state ->
+            val idx = state.tabs.indexOfFirst { it.id == tabId }
+            if (idx == -1) return@update state
+            if (state.tabs.size <= 1) {
+                state.copy(
+                    tabs = listOf(EditorTab(loadGeneration = 1)),
+                    activeTabIndex = 0
+                )
+            } else {
+                val updated = state.tabs.toMutableList().apply { removeAt(idx) }
+                val nextIdx = state.activeTabIndex.coerceAtMost(updated.lastIndex)
+                state.copy(tabs = updated, activeTabIndex = nextIdx)
+            }
+        }
+        updateSessionMetadata()
         scheduleRecoveryAutosave()
     }
 
-    fun updateActiveContent(newText: String) {
-        val words = runCatching { EricaCrypto.countWords(newText) }
-            .getOrDefault(newText.trim().split(Regex("\\s+")).count { it.isNotEmpty() })
+    // --- Editor Document & Format Sync ---
+
+    fun onEditorDocumentChanged(
+        tabId: String,
+        bodyHtml: String,
+        plainText: String,
+        line: Int,
+        col: Int,
+        markDirty: Boolean
+    ) {
+        resetIdleTimer()
+        val words = computeWordCount(plainText)
+        _uiState.update { state ->
+            val idx = state.tabs.indexOfFirst { it.id == tabId }
+            if (idx == -1) return@update state
+            val tabs = state.tabs.toMutableList()
+            val cur = tabs[idx]
+            tabs[idx] = cur.copy(
+                html = bodyHtml,
+                plainText = plainText,
+                wordCount = words,
+                cursorLine = line,
+                cursorCol = col,
+                isDirty = if (markDirty) true else cur.isDirty
+            )
+            state.copy(tabs = tabs)
+        }
+        if (markDirty) {
+            scheduleRecoveryAutosave()
+        }
+    }
+
+    fun onFormatStateChanged(formatState: EditorFormatState, line: Int, col: Int) {
         _uiState.update { state ->
             val tabs = state.tabs.toMutableList()
             val idx = state.activeTabIndex.coerceIn(tabs.indices)
-            tabs[idx] = tabs[idx].copy(content = newText, isDirty = true, wordCount = words)
-            state.copy(tabs = tabs)
+            tabs[idx] = tabs[idx].copy(cursorLine = line, cursorCol = col)
+            state.copy(formatState = formatState, tabs = tabs)
         }
+    }
+
+    fun markActiveTabClearedAfterSecureClear() {
+        _uiState.update { state ->
+            val tabs = state.tabs.toMutableList()
+            val idx = state.activeTabIndex.coerceIn(tabs.indices)
+            val cur = tabs[idx]
+            tabs[idx] = cur.copy(
+                title = "Untitled",
+                html = "",
+                plainText = "",
+                uri = null,
+                protectionMode = null,
+                isDirty = false,
+                isReadOnly = false,
+                wordCount = 0,
+                cursorLine = 1,
+                cursorCol = 1,
+                loadGeneration = cur.loadGeneration + 1
+            )
+            state.copy(
+                tabs = tabs,
+                infoDialog = InfoDialogState(
+                    "Clear Editor",
+                    "Editor contents cleared from the current session."
+                )
+            )
+        }
+        updateSessionMetadata()
         scheduleRecoveryAutosave()
     }
 
-    fun adjustFontSize(delta: Float) {
-        _uiState.update { state ->
-            val next = (state.editorFontSizeSp + delta).coerceIn(11f, 28f)
-            prefs.edit().putFloat("font_size_sp", next).apply()
-            state.copy(editorFontSizeSp = next)
+    // --- File Lock / Unlock (Read-Only Parity) ---
+
+    fun requestLockActiveFile() {
+        resetIdleTimer()
+        val tab = _uiState.value.activeTab
+        if (tab.uri == null && tab.plainText.isEmpty()) {
+            _uiState.update { it.copy(infoDialog = InfoDialogState("No File", "No file to lock.")) }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                confirmDialog = ConfirmDialogState(
+                    title = "Lock File",
+                    message = "Make file read-only in this editor session?",
+                    confirmLabel = "Lock",
+                    dismissLabel = "Cancel",
+                    onConfirm = {
+                        setActiveTabReadOnly(true)
+                        _uiState.update { s ->
+                            s.copy(infoDialog = InfoDialogState("Locked", "File is now read-only."))
+                        }
+                    }
+                )
+            )
         }
     }
 
+    fun requestUnlockActiveFile() {
+        resetIdleTimer()
+        val tab = _uiState.value.activeTab
+        if (tab.uri == null && !tab.isReadOnly) {
+            _uiState.update { it.copy(infoDialog = InfoDialogState("No File", "No file to unlock.")) }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                confirmDialog = ConfirmDialogState(
+                    title = "Unlock File",
+                    message = "Remove read-only protection?",
+                    confirmLabel = "Unlock",
+                    dismissLabel = "Cancel",
+                    onConfirm = {
+                        setActiveTabReadOnly(false)
+                        _uiState.update { s ->
+                            s.copy(infoDialog = InfoDialogState("Unlocked", "File is now writable."))
+                        }
+                    }
+                )
+            )
+        }
+    }
+
+    private fun setActiveTabReadOnly(readOnly: Boolean) {
+        _uiState.update { state ->
+            val tabs = state.tabs.toMutableList()
+            val idx = state.activeTabIndex.coerceIn(tabs.indices)
+            tabs[idx] = tabs[idx].copy(isReadOnly = readOnly)
+            state.copy(tabs = tabs)
+        }
+    }
+
+    // --- View Settings (Zoom, Theme, Toolbar, Screen Protection) ---
+
+    fun zoomIn() {
+        resetIdleTimer()
+        setZoomPercent(_uiState.value.zoomPercent + 15)
+    }
+
+    fun zoomOut() {
+        resetIdleTimer()
+        setZoomPercent(_uiState.value.zoomPercent - 15)
+    }
+
+    fun resetZoom() {
+        resetIdleTimer()
+        setZoomPercent(100)
+    }
+
+    private fun setZoomPercent(pct: Int) {
+        val clamped = pct.coerceIn(60, 240)
+        prefs.edit().putInt("zoom_percent", clamped).apply()
+        _uiState.update { it.copy(zoomPercent = clamped) }
+    }
+
     fun toggleTheme() {
+        resetIdleTimer()
         _uiState.update { state ->
             val next = !state.isDarkTheme
             prefs.edit().putBoolean("dark_theme", next).apply()
@@ -172,7 +675,17 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleFormatToolbar() {
+        resetIdleTimer()
+        _uiState.update { state ->
+            val next = !state.showFormatToolbar
+            prefs.edit().putBoolean("show_format_toolbar", next).apply()
+            state.copy(showFormatToolbar = next)
+        }
+    }
+
     fun toggleScreenProtection() {
+        resetIdleTimer()
         _uiState.update { state ->
             val next = !state.isScreenProtected
             prefs.edit().putBoolean("screen_protected", next).apply()
@@ -183,12 +696,17 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // --- Security & Organization Enrollment ---
+
     fun setNewFileMode(mode: ProtectionMode) {
+        resetIdleTimer()
         if (mode == ProtectionMode.ORGANIZATION && !vault.hasOrganizationTokens()) {
             _uiState.update {
                 it.copy(
-                    showOrgDialog = true,
-                    statusMessage = "Configure organization tokens before selecting Organization Token Mode."
+                    infoDialog = InfoDialogState(
+                        "Encryption Mode",
+                        "Configure both organization tokens under Security > Configure Organization Tokens first."
+                    )
                 )
             }
             return
@@ -197,24 +715,63 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 newFileMode = mode,
-                statusMessage = "New files will use ${mode.label}."
+                statusMessage = if (mode == ProtectionMode.ORGANIZATION) {
+                    "New files use Organization Token Mode."
+                } else {
+                    "New files use Password Mode."
+                }
             )
         }
     }
 
-    fun openOrganizationDialog() {
-        _uiState.update { it.copy(showOrgDialog = true) }
+    fun requestConfigureOrganizationTokens() {
+        resetIdleTimer()
+        if (vault.hasOrganizationTokens()) {
+            _uiState.update {
+                it.copy(
+                    confirmDialog = ConfirmDialogState(
+                        title = "Replace Organization Tokens?",
+                        message = "Old files still require the original tokens. Back them up before replacing them. Continue?",
+                        confirmLabel = "Yes",
+                        dismissLabel = "No",
+                        onConfirm = {
+                            _uiState.update { s -> s.copy(showOrgDialog = true) }
+                        }
+                    )
+                )
+            }
+        } else {
+            _uiState.update { it.copy(showOrgDialog = true) }
+        }
+    }
+
+    fun requestRemoveOrganizationTokens() {
+        resetIdleTimer()
+        _uiState.update {
+            it.copy(
+                confirmDialog = ConfirmDialogState(
+                    title = "Remove Local Organization Tokens?",
+                    message = "This removes this device's saved tokens, not access on other devices or copies of files. " +
+                        "Open tabs and locally encrypted recovery snapshots are not erased. " +
+                        "Existing files still need the original tokens. Continue only if you have a secure backup.",
+                    confirmLabel = "Yes",
+                    dismissLabel = "No",
+                    isDestructive = true,
+                    onConfirm = { removeOrganizationEnrollment() }
+                )
+            )
+        }
     }
 
     fun dismissOrganizationDialog() {
         _uiState.update { it.copy(showOrgDialog = false) }
     }
 
-    fun saveOrganizationEnrollment(token1: String, token2: String) {
+    fun saveOrganizationEnrollment(token1: String, check1: String, token2: String, check2: String) {
         viewModelScope.launch {
             runCatching {
                 withContext(Dispatchers.Default) {
-                    val validated = EricaCrypto.validateOrganizationTokens(token1, token2)
+                    val validated = EricaCrypto.validateOrganizationChecks(token1, check1, token2, check2)
                     vault.saveOrganizationTokens(validated)
                 }
             }.onSuccess {
@@ -224,16 +781,23 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                         isOrgEnrolled = true,
                         newFileMode = ProtectionMode.ORGANIZATION,
                         showOrgDialog = false,
-                        statusMessage = "Organization tokens saved in Android Keystore. Organization Token Mode active."
+                        statusMessage = "Organization tokens protected locally. New files use Organization Token Mode."
                     )
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(statusMessage = err.message ?: "Failed to save organization tokens.") }
+                _uiState.update {
+                    it.copy(
+                        infoDialog = InfoDialogState(
+                            "Organization Setup",
+                            err.message ?: "Failed to save organization tokens."
+                        )
+                    )
+                }
             }
         }
     }
 
-    fun removeOrganizationEnrollment() {
+    private fun removeOrganizationEnrollment() {
         vault.clearOrganizationTokens()
         prefs.edit().putBoolean("use_org_mode", false).apply()
         _uiState.update {
@@ -241,12 +805,27 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                 isOrgEnrolled = false,
                 newFileMode = ProtectionMode.PASSWORD,
                 showOrgDialog = false,
-                statusMessage = "Local organization tokens removed. Switched new files to Password Mode."
+                statusMessage = "Local organization tokens removed; new files use Password Mode."
             )
         }
     }
 
+    // --- File Open / Save / Image Encrypt & Decrypt ---
+
     fun onOpenDocumentUri(uri: Uri) {
+        resetIdleTimer()
+        val existingIdx = _uiState.value.tabs.indexOfFirst { it.uri == uri }
+        if (existingIdx >= 0) {
+            val existingTitle = _uiState.value.tabs[existingIdx].title
+            _uiState.update {
+                it.copy(
+                    activeTabIndex = existingIdx,
+                    infoDialog = InfoDialogState("File Already Open", "'$existingTitle' is already open.")
+                )
+            }
+            return
+        }
+
         viewModelScope.launch {
             setBusy(true, "Inspecting encrypted file...")
             val result = runCatching {
@@ -258,7 +837,9 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
             }
             result.onFailure { err ->
                 setBusy(false)
-                _uiState.update { it.copy(statusMessage = "Failed to open file: ${err.message}") }
+                _uiState.update {
+                    it.copy(infoDialog = InfoDialogState("Error", "Decryption failed: ${err.message}"))
+                }
             }.onSuccess { (name, inspection) ->
                 when (inspection) {
                     is DocumentOpenInspection.OrganizationFile -> {
@@ -266,7 +847,12 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                         if (tokens == null) {
                             setBusy(false)
                             _uiState.update {
-                                it.copy(statusMessage = "This file requires Organization Token Mode. Configure your organization tokens first.")
+                                it.copy(
+                                    infoDialog = InfoDialogState(
+                                        "Organization Required",
+                                        "Configure both organization tokens under Security > Configure Organization Tokens first."
+                                    )
+                                )
                             }
                             return@onSuccess
                         }
@@ -278,9 +864,16 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         setBusy(false)
                         decrypted.onSuccess { html ->
-                            openTabWithContent(uri, name, html, ProtectionMode.ORGANIZATION, password = null)
+                            openTabWithContent(uri, name, html, ProtectionMode.ORGANIZATION)
                         }.onFailure { err ->
-                            _uiState.update { it.copy(statusMessage = err.message ?: "Organization decryption failed.") }
+                            _uiState.update {
+                                it.copy(
+                                    infoDialog = InfoDialogState(
+                                        "Error",
+                                        err.message ?: "Organization decryption failed."
+                                    )
+                                )
+                            }
                         }
                     }
                     is DocumentOpenInspection.PasswordFile -> {
@@ -301,42 +894,71 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onSaveCurrentTabToExistingUri() {
+        resetIdleTimer()
         val tab = _uiState.value.activeTab
         val uri = tab.uri ?: return
         val mode = tab.protectionMode ?: _uiState.value.newFileMode
         when (mode) {
-            ProtectionMode.ORGANIZATION -> saveTabWithOrganization(uri, tab.id)
+            ProtectionMode.ORGANIZATION -> saveTabWithOrganization(uri, tab.id, closeAfterSave = false)
             ProtectionMode.PASSWORD -> {
-                val cachedPw = tab.cachedPassword
-                if (cachedPw != null) {
-                    saveTabWithPassword(uri, tab.id, cachedPw)
-                } else {
-                    _uiState.update {
-                        it.copy(passwordPrompt = PasswordPromptAction.SaveDocument(uri, tab.id, isSaveAs = false))
-                    }
+                _uiState.update {
+                    it.copy(
+                        passwordPrompt = PasswordPromptAction.SaveDocument(
+                            uri = uri,
+                            tabId = tab.id,
+                            isSaveAs = false,
+                            requireConfirmation = false,
+                            closeTabAfterSave = false
+                        )
+                    )
                 }
             }
         }
     }
 
     fun onSaveAsUriSelected(uri: Uri) {
-        val tab = _uiState.value.activeTab
+        resetIdleTimer()
+        val closeTabId = _uiState.value.pendingSaveAsForCloseTabId
+        val tab = if (closeTabId != null) {
+            _uiState.value.tabs.firstOrNull { it.id == closeTabId } ?: _uiState.value.activeTab
+        } else {
+            _uiState.value.activeTab
+        }
+        val closeAfter = closeTabId != null
+        _uiState.update { it.copy(pendingSaveAsForCloseTabId = null) }
+
         when (_uiState.value.newFileMode) {
-            ProtectionMode.ORGANIZATION -> saveTabWithOrganization(uri, tab.id)
+            ProtectionMode.ORGANIZATION -> saveTabWithOrganization(uri, tab.id, closeAfterSave = closeAfter)
             ProtectionMode.PASSWORD -> {
                 _uiState.update {
-                    it.copy(passwordPrompt = PasswordPromptAction.SaveDocument(uri, tab.id, isSaveAs = true))
+                    it.copy(
+                        passwordPrompt = PasswordPromptAction.SaveDocument(
+                            uri = uri,
+                            tabId = tab.id,
+                            isSaveAs = true,
+                            requireConfirmation = true,
+                            closeTabAfterSave = closeAfter
+                        )
+                    )
                 }
             }
         }
     }
 
     fun onEncryptImageUrisSelected(sourceImageUri: Uri, destEimgUri: Uri) {
+        resetIdleTimer()
         when (_uiState.value.newFileMode) {
             ProtectionMode.ORGANIZATION -> {
                 val tokens = vault.loadOrganizationTokens()
                 if (tokens == null) {
-                    _uiState.update { it.copy(statusMessage = "Configure organization tokens first.") }
+                    _uiState.update {
+                        it.copy(
+                            infoDialog = InfoDialogState(
+                                "Encryption Mode",
+                                "Configure both organization tokens under Security > Configure Organization Tokens first."
+                            )
+                        )
+                    }
                     return
                 }
                 encryptImage(sourceImageUri, destEimgUri, ProtectionMode.ORGANIZATION, null, tokens)
@@ -349,35 +971,86 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun onDecryptImageUrisSelected(sourceEimgUri: Uri, destImageUri: Uri) {
+    fun onDecryptImageSourceSelected(sourceEimgUri: Uri) {
+        resetIdleTimer()
         viewModelScope.launch {
             setBusy(true, "Inspecting encrypted image...")
-            val bytesResult = runCatching {
-                withContext(Dispatchers.IO) { repository.readBytes(sourceEimgUri) }
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val name = repository.queryDisplayName(sourceEimgUri)
+                    val bytes = repository.readBytes(sourceEimgUri)
+                    name to bytes
+                }
             }
-            bytesResult.onFailure { err ->
+            result.onFailure { err ->
                 setBusy(false)
-                _uiState.update { it.copy(statusMessage = "Cannot read image: ${err.message}") }
-            }.onSuccess { bytes ->
+                _uiState.update {
+                    it.copy(infoDialog = InfoDialogState("Error", "Image decryption failed: ${err.message}"))
+                }
+            }.onSuccess { (name, bytes) ->
                 if (EricaCrypto.isOrganizationData(bytes)) {
                     val tokens = vault.loadOrganizationTokens()
                     if (tokens == null) {
                         setBusy(false)
-                        _uiState.update { it.copy(statusMessage = "This encrypted image requires Organization Token Mode.") }
+                        _uiState.update {
+                            it.copy(
+                                infoDialog = InfoDialogState(
+                                    "Organization Required",
+                                    "This image requires the original organization token pair."
+                                )
+                            )
+                        }
                         return@onSuccess
                     }
-                    decryptImage(bytes, destImageUri, password = null, tokens = tokens)
+                    decryptImageToPendingSave(name, bytes, password = null, tokens = tokens)
                 } else {
                     setBusy(false)
                     _uiState.update {
-                        it.copy(passwordPrompt = PasswordPromptAction.DecryptImage(sourceEimgUri, bytes, destImageUri))
+                        it.copy(
+                            passwordPrompt = PasswordPromptAction.DecryptImage(
+                                sourceDisplayName = name,
+                                cipherBytes = bytes
+                            )
+                        )
                     }
                 }
             }
         }
     }
 
+    fun onDecryptedImageDestinationSelected(destUri: Uri) {
+        val pending = _uiState.value.pendingDecryptedImage ?: return
+        _uiState.update { it.copy(pendingDecryptedImage = null) }
+        viewModelScope.launch {
+            setBusy(true, "Saving decrypted image...")
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    repository.writeBytes(destUri, pending.imageBytes)
+                    repository.queryDisplayName(destUri)
+                }
+            }
+            setBusy(false)
+            result.onSuccess { savedName ->
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "Decrypted image: $savedName",
+                        infoDialog = InfoDialogState("Image Decrypted", "Image decrypted successfully.")
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(infoDialog = InfoDialogState("Error", "Image decryption failed: ${err.message}"))
+                }
+            }
+        }
+    }
+
+    fun cancelPendingDecryptedImageSave() {
+        _uiState.update { it.copy(pendingDecryptedImage = null) }
+    }
+
     fun submitPasswordPrompt(password: String) {
+        resetIdleTimer()
         val action = _uiState.value.passwordPrompt ?: return
         _uiState.update { it.copy(passwordPrompt = null) }
         when (action) {
@@ -391,20 +1064,33 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     setBusy(false)
                     result.onSuccess { html ->
-                        openTabWithContent(action.uri, action.displayName, html, ProtectionMode.PASSWORD, password)
+                        openTabWithContent(action.uri, action.displayName, html, ProtectionMode.PASSWORD)
                     }.onFailure { err ->
-                        _uiState.update { it.copy(statusMessage = err.message ?: "Incorrect password or corrupted file.") }
+                        _uiState.update {
+                            it.copy(
+                                infoDialog = InfoDialogState(
+                                    "Integrity Error",
+                                    err.message ?: "File appears tampered with or corrupted."
+                                )
+                            )
+                        }
                     }
                 }
             }
             is PasswordPromptAction.SaveDocument -> {
-                saveTabWithPassword(action.uri, action.tabId, password)
+                saveTabWithPassword(
+                    uri = action.uri,
+                    tabId = action.tabId,
+                    password = password,
+                    closeAfterSave = action.closeTabAfterSave,
+                    isSaveAs = action.isSaveAs
+                )
             }
             is PasswordPromptAction.EncryptImage -> {
                 encryptImage(action.sourceImageUri, action.destUri, ProtectionMode.PASSWORD, password, null)
             }
             is PasswordPromptAction.DecryptImage -> {
-                decryptImage(action.cipherBytes, action.destUri, password = password, tokens = null)
+                decryptImageToPendingSave(action.sourceDisplayName, action.cipherBytes, password = password, tokens = null)
             }
         }
     }
@@ -413,51 +1099,103 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(passwordPrompt = null) }
     }
 
+    fun showAboutDialog() {
+        resetIdleTimer()
+        _uiState.update { it.copy(showAboutDialog = true) }
+    }
+
+    fun dismissAboutDialog() {
+        _uiState.update { it.copy(showAboutDialog = false) }
+    }
+
+    fun showInfoDialog(title: String, message: String) {
+        _uiState.update { it.copy(infoDialog = InfoDialogState(title, message)) }
+    }
+
+    fun dismissInfoDialog() {
+        _uiState.update { it.copy(infoDialog = null) }
+    }
+
+    fun dismissConfirmDialog() {
+        _uiState.update { it.copy(confirmDialog = null) }
+    }
+
+    fun dismissClearAfterSavePrompt() {
+        _uiState.update { it.copy(pendingClearAfterSavePrompt = false) }
+    }
+
     fun clearStatusMessage() {
         _uiState.update { it.copy(statusMessage = null) }
     }
 
-    private fun saveTabWithPassword(uri: Uri, tabId: String, password: String) {
+    private fun saveTabWithPassword(
+        uri: Uri,
+        tabId: String,
+        password: String,
+        closeAfterSave: Boolean,
+        isSaveAs: Boolean
+    ) {
         val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
-        val html = HtmlCodec.plainTextToEricaHtml(tab.content)
+        val documentHtml = HtmlCodec.wrapEricaDocumentHtml(tab.html)
         viewModelScope.launch {
             setBusy(true, "Encrypting & saving...")
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    repository.writePasswordDocument(uri, html, password)
+                    repository.writePasswordDocument(uri, documentHtml, password)
                     repository.queryDisplayName(uri)
                 }
             }
             setBusy(false)
             result.onSuccess { name ->
-                markTabSaved(tabId, uri, name, ProtectionMode.PASSWORD, password)
+                markTabSaved(tabId, uri, name, ProtectionMode.PASSWORD, isSaveAs, closeAfterSave)
             }.onFailure { err ->
-                _uiState.update { it.copy(statusMessage = err.message ?: "Failed to save encrypted document.") }
+                _uiState.update {
+                    it.copy(
+                        infoDialog = InfoDialogState(
+                            "Error",
+                            "Save failed: ${err.message ?: "Unknown error"}"
+                        )
+                    )
+                }
             }
         }
     }
 
-    private fun saveTabWithOrganization(uri: Uri, tabId: String) {
+    private fun saveTabWithOrganization(uri: Uri, tabId: String, closeAfterSave: Boolean) {
         val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
         val tokens = vault.loadOrganizationTokens()
         if (tokens == null) {
-            _uiState.update { it.copy(statusMessage = "Organization tokens are not configured.") }
+            _uiState.update {
+                it.copy(
+                    infoDialog = InfoDialogState(
+                        "Organization Required",
+                        "Configure both organization tokens under Security > Configure Organization Tokens first."
+                    )
+                )
+            }
             return
         }
-        val html = HtmlCodec.plainTextToEricaHtml(tab.content)
+        val documentHtml = HtmlCodec.wrapEricaDocumentHtml(tab.html)
         viewModelScope.launch {
             setBusy(true, "Encrypting with organization tokens...")
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    repository.writeOrganizationDocument(uri, html, tokens)
+                    repository.writeOrganizationDocument(uri, documentHtml, tokens)
                     repository.queryDisplayName(uri)
                 }
             }
             setBusy(false)
             result.onSuccess { name ->
-                markTabSaved(tabId, uri, name, ProtectionMode.ORGANIZATION, password = null)
+                markTabSaved(tabId, uri, name, ProtectionMode.ORGANIZATION, isSaveAs = false, closeAfterSave = closeAfterSave)
             }.onFailure { err ->
-                _uiState.update { it.copy(statusMessage = err.message ?: "Failed to save organization document.") }
+                _uiState.update {
+                    it.copy(
+                        infoDialog = InfoDialogState(
+                            "Error",
+                            "Save failed: ${err.message ?: "Unknown error"}"
+                        )
+                    )
+                }
             }
         }
     }
@@ -474,37 +1212,64 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
                     repository.encryptImageToUri(sourceImageUri, destUri, mode, password, tokens)
+                    repository.queryDisplayName(destUri)
                 }
             }
             setBusy(false)
-            result.onSuccess {
-                _uiState.update { it.copy(statusMessage = "Encrypted image (.eimg) saved successfully.") }
+            result.onSuccess { savedName ->
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "Encrypted image: $savedName",
+                        infoDialog = InfoDialogState(
+                            "Image Encrypted",
+                            "Encrypted copy created successfully. The original plaintext image was not removed."
+                        )
+                    )
+                }
             }.onFailure { err ->
-                _uiState.update { it.copy(statusMessage = err.message ?: "Failed to encrypt image.") }
+                _uiState.update {
+                    it.copy(infoDialog = InfoDialogState("Error", "Image encryption failed: ${err.message}"))
+                }
             }
         }
     }
 
-    private fun decryptImage(
+    private fun decryptImageToPendingSave(
+        sourceDisplayName: String,
         cipherBytes: ByteArray,
-        destUri: Uri,
         password: String?,
         tokens: OrganizationTokenPair?
     ) {
         viewModelScope.launch {
             setBusy(true, "Decrypting image...")
             val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    val unpacked = repository.decryptImageBytes(cipherBytes, password, tokens)
-                    repository.writeBytes(destUri, unpacked.imageBytes)
-                    unpacked.extension
+                withContext(Dispatchers.Default) {
+                    repository.decryptImageBytes(cipherBytes, password, tokens)
                 }
             }
             setBusy(false)
-            result.onSuccess { ext ->
-                _uiState.update { it.copy(statusMessage = "Decrypted image ($ext) saved. Protect the decrypted output.") }
+            result.onSuccess { unpacked ->
+                val stem = sourceDisplayName.substringBeforeLast('.', sourceDisplayName).ifBlank { "decrypted_image" }
+                val ext = unpacked.extension.ifBlank { ".png" }
+                val normalizedExt = if (ext.startsWith(".")) ext else ".$ext"
+                _uiState.update {
+                    it.copy(
+                        pendingDecryptedImage = PendingDecryptedImageSave(
+                            suggestedFileName = "$stem$normalizedExt",
+                            extension = normalizedExt,
+                            imageBytes = unpacked.imageBytes
+                        )
+                    )
+                }
             }.onFailure { err ->
-                _uiState.update { it.copy(statusMessage = err.message ?: "Failed to decrypt image.") }
+                _uiState.update {
+                    it.copy(
+                        infoDialog = InfoDialogState(
+                            "Integrity Error",
+                            err.message ?: "Encrypted image is tampered with or corrupted."
+                        )
+                    )
+                }
             }
         }
     }
@@ -513,32 +1278,52 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         uri: Uri,
         title: String,
         html: String,
-        mode: ProtectionMode,
-        password: String?
+        mode: ProtectionMode
     ) {
+        val safeBody = HtmlCodec.sanitizeForEditor(html)
         val plain = HtmlCodec.htmlToPlainText(html)
-        val words = runCatching { EricaCrypto.countWords(plain) }.getOrDefault(0)
+        val words = computeWordCount(plain)
         _uiState.update { state ->
-            val newTab = EditorTab(
-                title = title,
-                content = plain,
-                uri = uri,
-                protectionMode = mode,
-                cachedPassword = password,
-                isDirty = false,
-                wordCount = words
-            )
-            val tabs = if (state.tabs.size == 1 && state.tabs[0].uri == null && !state.tabs[0].isDirty && state.tabs[0].content.isEmpty()) {
-                listOf(newTab)
+            val current = state.activeTab
+            val reuseCurrent = current.uri == null && !current.isDirty && current.plainText.isEmpty() &&
+                !current.html.contains("<table", ignoreCase = true)
+            if (reuseCurrent) {
+                val tabs = state.tabs.toMutableList()
+                val idx = state.activeTabIndex.coerceIn(tabs.indices)
+                tabs[idx] = current.copy(
+                    title = title,
+                    html = safeBody,
+                    plainText = plain,
+                    uri = uri,
+                    protectionMode = mode,
+                    isDirty = false,
+                    isReadOnly = false,
+                    wordCount = words,
+                    loadGeneration = current.loadGeneration + 1
+                )
+                state.copy(tabs = tabs, statusMessage = "Opened: $title")
             } else {
-                state.tabs + newTab
+                val newTab = EditorTab(
+                    title = title,
+                    html = safeBody,
+                    plainText = plain,
+                    uri = uri,
+                    protectionMode = mode,
+                    isDirty = false,
+                    isReadOnly = false,
+                    wordCount = words,
+                    loadGeneration = 1
+                )
+                val tabs = state.tabs + newTab
+                state.copy(
+                    tabs = tabs,
+                    activeTabIndex = tabs.lastIndex,
+                    statusMessage = "Opened: $title"
+                )
             }
-            state.copy(
-                tabs = tabs,
-                activeTabIndex = tabs.lastIndex,
-                statusMessage = "Opened $title (${mode.label})."
-            )
         }
+        recordRecentFile(uri, title)
+        updateSessionMetadata()
     }
 
     private fun markTabSaved(
@@ -546,7 +1331,8 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
         uri: Uri,
         title: String,
         mode: ProtectionMode,
-        password: String?
+        isSaveAs: Boolean,
+        closeAfterSave: Boolean
     ) {
         _uiState.update { state ->
             val updated = state.tabs.map { tab ->
@@ -555,38 +1341,35 @@ class EricaViewModel(application: Application) : AndroidViewModel(application) {
                         title = title,
                         uri = uri,
                         protectionMode = mode,
-                        cachedPassword = password,
                         isDirty = false
                     )
                 } else {
                     tab
                 }
             }
-            state.copy(tabs = updated, statusMessage = "Saved $title (${mode.label}).")
+            val label = if (isSaveAs) "Saved As: $title" else "Saved: $title"
+            state.copy(tabs = updated, statusMessage = label)
         }
+        recordRecentFile(uri, title)
+        updateSessionMetadata()
         scheduleRecoveryAutosave()
+
+        if (closeAfterSave) {
+            forceCloseTabById(tabId)
+        } else {
+            _uiState.update { it.copy(pendingClearAfterSavePrompt = true) }
+        }
     }
 
-    private fun scheduleRecoveryAutosave() {
-        recoveryAutosaveJob?.cancel()
-        recoveryAutosaveJob = viewModelScope.launch {
-            delay(4_000)
-            val dirtyTabs = _uiState.value.tabs.filter { it.isDirty && it.content.isNotEmpty() }
-            withContext(Dispatchers.IO) {
-                if (dirtyTabs.isEmpty()) {
-                    recoveryManager.clearSnapshot()
-                } else {
-                    val snapshots = dirtyTabs.map {
-                        RecoveryTabSnapshot(
-                            title = it.title,
-                            html = HtmlCodec.plainTextToEricaHtml(it.content),
-                            uriString = it.uri?.toString()
-                        )
-                    }
-                    recoveryManager.saveSnapshot(snapshots)
-                }
-            }
-        }
+    private fun computeWordCount(text: String): Int {
+        if (text.isBlank()) return 0
+        return runCatching { EricaCrypto.countWords(text) }
+            .getOrDefault(text.trim().split(Regex("\\s+")).count { it.isNotEmpty() })
+    }
+
+    fun suggestEricaFilename(title: String): String {
+        val base = title.trim().ifEmpty { "document" }
+        return if (base.endsWith(".erica", ignoreCase = true)) base else "$base.erica"
     }
 
     private fun setBusy(busy: Boolean, message: String = "") {

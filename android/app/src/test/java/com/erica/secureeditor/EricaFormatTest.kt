@@ -5,6 +5,7 @@ import com.erica.secureeditor.crypto.InvalidFileFormatException
 import com.erica.secureeditor.model.HtmlCodec
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -32,5 +33,46 @@ class EricaFormatTest {
         assertTrue(HtmlCodec.looksLikeHtml(html))
         val back = HtmlCodec.htmlToPlainText(html)
         assertEquals(original, back)
+    }
+
+    @Test
+    fun isSafeExternalUrlMatchesDesktopRules() {
+        assertTrue(HtmlCodec.isSafeExternalUrl("https://example.com/path?a=1"))
+        assertTrue(HtmlCodec.isSafeExternalUrl("http://example.org"))
+        assertFalse(HtmlCodec.isSafeExternalUrl("javascript:alert(1)"))
+        assertFalse(HtmlCodec.isSafeExternalUrl("file:///etc/passwd"))
+        assertFalse(HtmlCodec.isSafeExternalUrl("content://com.example/doc"))
+        assertFalse(HtmlCodec.isSafeExternalUrl(""))
+        assertFalse(HtmlCodec.isSafeExternalUrl("https://"))
+    }
+
+    @Test
+    fun sanitizeForEditorRemovesScriptsAndKeepsTablesAndFormatting() {
+        val qtHtml = """
+            <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.0//EN">
+            <html><head><style>p{margin:0;}</style></head>
+            <body>
+            <p onclick="evil()"><b>Bold</b> and <a href="javascript:alert(1)">bad</a></p>
+            <script>alert('xss')</script>
+            <table border="1"><tr><td style="background-color:#245a81">Header</td></tr></table>
+            </body></html>
+        """.trimIndent()
+        val sanitized = HtmlCodec.sanitizeForEditor(qtHtml)
+        assertFalse(sanitized.contains("<script", ignoreCase = true))
+        assertFalse(sanitized.contains("onclick", ignoreCase = true))
+        assertFalse(sanitized.contains("javascript:", ignoreCase = true))
+        assertTrue(sanitized.contains("<b>Bold</b>"))
+        assertTrue(sanitized.contains("<table"))
+        assertTrue(sanitized.contains("#245a81"))
+    }
+
+    @Test
+    fun wrapEricaDocumentHtmlProducesDesktopCompatibleEnvelope() {
+        val wrapped = HtmlCodec.wrapEricaDocumentHtml("<p><b>Hello</b></p><table><tr><td>A</td></tr></table>")
+        assertTrue(wrapped.startsWith("<!DOCTYPE HTML"))
+        assertTrue(wrapped.contains("<body>"))
+        assertTrue(wrapped.contains("<b>Hello</b>"))
+        assertTrue(wrapped.contains("<table><tr><td>A</td></tr></table>"))
+        assertTrue(wrapped.endsWith("</body></html>"))
     }
 }

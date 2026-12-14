@@ -21,6 +21,7 @@ class RecoveryManager(
 
     fun hasSnapshot(): Boolean = recoveryFile.exists() && recoveryFile.length() > 0
 
+    @Synchronized
     fun saveSnapshot(tabs: List<RecoveryTabSnapshot>) {
         if (tabs.isEmpty()) {
             clearSnapshot()
@@ -33,11 +34,12 @@ class RecoveryManager(
                     put("title", tab.title)
                     put("html", tab.html)
                     put("uri", tab.uriString ?: JSONObject.NULL)
+                    put("protection_mode", tab.protectionMode ?: JSONObject.NULL)
                 }
             )
         }
         val root = JSONObject().apply {
-            put("version", 1)
+            put("version", 2)
             put("tabs", array)
         }
         val key = vault.getOrCreateRecoveryKey()
@@ -49,6 +51,7 @@ class RecoveryManager(
         }
     }
 
+    @Synchronized
     fun loadSnapshot(): List<RecoveryTabSnapshot> {
         if (!hasSnapshot()) return emptyList()
         return runCatching {
@@ -63,7 +66,8 @@ class RecoveryManager(
                         RecoveryTabSnapshot(
                             title = obj.optString("title", "Recovered"),
                             html = obj.optString("html", ""),
-                            uriString = if (obj.isNull("uri")) null else obj.optString("uri")
+                            uriString = if (obj.isNull("uri")) null else obj.optString("uri"),
+                            protectionMode = if (obj.isNull("protection_mode")) null else obj.optString("protection_mode")
                         )
                     )
                 }
@@ -71,6 +75,7 @@ class RecoveryManager(
         }.getOrDefault(emptyList())
     }
 
+    @Synchronized
     fun clearSnapshot() {
         runCatching { recoveryFile.delete() }
         runCatching { tempFile.delete() }

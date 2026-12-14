@@ -12,8 +12,8 @@ android {
         applicationId = "com.erica.secureeditor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "3.6.0-android"
+        versionCode = 2
+        versionName = "3.6.1-android"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {

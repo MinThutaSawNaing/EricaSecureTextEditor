@@ -1,0 +1,1331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+<style>
+  :root {
+    --bg: #252526;
+    --fg: #d4d4d4;
+    --placeholder: #858585;
+    --link: #8ab4f8;
+    --selection-bg: #245a81;
+    --selection-fg: #ffffff;
+    --table-border: #6c757d;
+    --cell-focus: #007acc;
+  }
+  body.light {
+    --bg: #ffffff;
+    --fg: #000000;
+    --placeholder: #7a7f87;
+    --link: #245ea8;
+    --selection-bg: #dce8f5;
+    --selection-fg: #000000;
+    --table-border: #6c757d;
+    --cell-focus: #245ea8;
+  }
+  * {
+    box-sizing: border-box;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: "Fira Code", "Roboto Mono", monospace;
+    font-size: 12pt;
+    line-height: 1.5;
+    -webkit-text-size-adjust: 100%;
+  }
+  #editor {
+    min-height: 100%;
+    width: 100%;
+    padding: 14px 16px 72px 16px;
+    outline: none;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+    white-space: pre-wrap;
+    caret-color: var(--cell-focus);
+  }
+  #editor:empty::before {
+    content: attr(data-placeholder);
+    color: var(--placeholder);
+    pointer-events: none;
+    display: block;
+  }
+  #editor ::selection {
+    background: var(--selection-bg);
+    color: var(--selection-fg);
+  }
+  #editor a {
+    color: var(--link);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  #editor p {
+    margin: 0 0 4px 0;
+  }
+  #editor ul, #editor ol {
+    margin: 4px 0 4px 22px;
+    padding: 0;
+  }
+  #editor table {
+    border-collapse: separate;
+    border-spacing: 0;
+    max-width: 100%;
+    margin: 8px 0;
+    table-layout: fixed;
+  }
+  #editor td, #editor th {
+    border: 1px solid var(--table-border);
+    padding: 6px;
+    vertical-align: top;
+    min-width: 32px;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+  }
+  #editor td.erica-active-cell, #editor th.erica-active-cell {
+    box-shadow: inset 0 0 0 1.5px var(--cell-focus);
+  }
+</style>
+</head>
+<body>
+<div id="editor" contenteditable="true" spellcheck="true" data-placeholder="Start writing your encrypted note..."></div>
+<script>
+(function() {
+  const editor = document.getElementById('editor');
+  const DEFAULT_BORDER_COLOR = '#6c757d';
+  const BLUE_HEADER_BG = '#245a81';
+  const BAND_ROW_BG = '#eaf2f8';
+
+  let currentTabId = '';
+  let isReadOnly = false;
+  let zoomPercent = 100;
+  let lastRange = null;
+  let lastCell = null;
+  let historyStack = [];
+  let historyIndex = -1;
+  let suppressNotify = false;
+  let inputTimer = null;
+
+  function bridge() {
+    return window.EricaBridge || null;
+  }
+
+  function clearActiveCellMarker() {
+    const marked = editor.querySelectorAll('.erica-active-cell');
+    for (let i = 0; i < marked.length; i++) {
+      marked[i].classList.remove('erica-active-cell');
+    }
+  }
+
+  function cleanHtmlForExport() {
+    const clone = editor.cloneNode(true);
+    const marked = clone.querySelectorAll('.erica-active-cell');
+    for (let i = 0; i < marked.length; i++) {
+      marked[i].classList.remove('erica-active-cell');
+      if (!marked[i].getAttribute('class')) marked[i].removeAttribute('class');
+    }
+    return clone.innerHTML;
+  }
+
+  function getPlainText() {
+    return (editor.innerText || '').replace(/\r\n/g, '\n').replace(/\u200B/g, '');
+  }
+
+  function pushHistory(force) {
+    const snap = cleanHtmlForExport();
+    if (!force && historyIndex >= 0 && historyStack[historyIndex] === snap) {
+      return;
+    }
+    if (historyIndex < historyStack.length - 1) {
+      historyStack = historyStack.slice(0, historyIndex + 1);
+    }
+    historyStack.push(snap);
+    if (historyStack.length > 80) {
+      historyStack.shift();
+    }
+    historyIndex = historyStack.length - 1;
+  }
+
+  function ensureVisibleTableBorders() {
+    const tables = editor.querySelectorAll('table');
+    for (let i = 0; i < tables.length; i++) {
+      const t = tables[i];
+      if (!t.style.borderColor) {
+        t.style.borderColor = DEFAULT_BORDER_COLOR;
+      }
+      if (!t.style.borderWidth && (t.getAttribute('border') === null || Number(t.getAttribute('border')) > 0)) {
+        t.style.borderStyle = 'solid';
+        t.style.borderWidth = '1px';
+      }
+      if (!t.style.borderCollapse || t.style.borderCollapse === 'collapse') {
+        t.style.borderCollapse = 'separate';
+      }
+      if (!t.style.borderSpacing) {
+        t.style.borderSpacing = '0px';
+      }
+    }
+  }
+
+  function findAncestor(node, tagNames) {
+    let cur = node;
+    while (cur && cur !== editor) {
+      if (cur.nodeType === 1 && tagNames.indexOf(cur.tagName.toUpperCase()) !== -1) {
+        return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  function getSelectionRange() {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const r = sel.getRangeAt(0);
+      if (editor.contains(r.commonAncestorContainer)) {
+        return r;
+      }
+    }
+    return lastRange;
+  }
+
+  function saveSelection() {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const r = sel.getRangeAt(0);
+      if (editor.contains(r.commonAncestorContainer)) {
+        lastRange = r.cloneRange();
+        const cell = findAncestor(r.startContainer, ['TD', 'TH']);
+        if (cell) {
+          lastCell = cell;
+        } else if (!findAncestor(r.endContainer, ['TD', 'TH'])) {
+          lastCell = null;
+        }
+      }
+    }
+  }
+
+  function restoreSelection() {
+    editor.focus();
+    if (lastRange) {
+      try {
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(lastRange);
+        return true;
+      } catch (e) {
+        lastRange = null;
+      }
+    }
+    return false;
+  }
+
+  function placeCursorInNode(node) {
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    lastRange = range.cloneRange();
+    const cell = findAncestor(node, ['TD', 'TH']);
+    lastCell = cell;
+    updateActiveCellVisual();
+  }
+
+  function getCurrentCell() {
+    const r = getSelectionRange();
+    if (r) {
+      const c = findAncestor(r.startContainer, ['TD', 'TH']);
+      if (c && editor.contains(c)) {
+        lastCell = c;
+        return c;
+      }
+    }
+    if (lastCell && editor.contains(lastCell)) {
+      return lastCell;
+    }
+    return null;
+  }
+
+  function getCurrentTable() {
+    const cell = getCurrentCell();
+    return cell ? findAncestor(cell, ['TABLE']) : null;
+  }
+
+  function updateActiveCellVisual() {
+    clearActiveCellMarker();
+    const cell = getCurrentCell();
+    if (cell) {
+      cell.classList.add('erica-active-cell');
+    }
+  }
+
+  function computeLineAndCol() {
+    try {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) return { line: 1, col: 1 };
+      const r = sel.getRangeAt(0);
+      if (!editor.contains(r.startContainer)) return { line: 1, col: 1 };
+      const pre = document.createRange();
+      pre.selectNodeContents(editor);
+      pre.setEnd(r.startContainer, r.startOffset);
+      const frag = pre.cloneContents();
+      const tmp = document.createElement('div');
+      tmp.style.position = 'fixed';
+      tmp.style.left = '-99999px';
+      tmp.style.whiteSpace = 'pre-wrap';
+      tmp.appendChild(frag);
+      document.body.appendChild(tmp);
+      const text = (tmp.innerText || '').replace(/\r\n/g, '\n');
+      document.body.removeChild(tmp);
+      const lines = text.split('\n');
+      return {
+        line: Math.max(1, lines.length),
+        col: (lines[lines.length - 1] || '').length + 1
+      };
+    } catch (e) {
+      return { line: 1, col: 1 };
+    }
+  }
+
+  function buildTableMatrix(table) {
+    const rows = Array.from(table.rows);
+    const matrix = [];
+    let maxCols = 0;
+    for (let r = 0; r < rows.length; r++) {
+      if (!matrix[r]) matrix[r] = [];
+      let c = 0;
+      const cells = Array.from(rows[r].cells);
+      for (let i = 0; i < cells.length; i++) {
+        while (matrix[r][c]) c++;
+        const cell = cells[i];
+        const rs = Math.max(1, cell.rowSpan || 1);
+        const cs = Math.max(1, cell.colSpan || 1);
+        for (let dr = 0; dr < rs; dr++) {
+          if (!matrix[r + dr]) matrix[r + dr] = [];
+          for (let dc = 0; dc < cs; dc++) {
+            matrix[r + dr][c + dc] = { cell: cell, row: r, col: c, rowSpan: rs, colSpan: cs };
+          }
+        }
+        c += cs;
+        if (c > maxCols) maxCols = c;
+      }
+    }
+    return { matrix: matrix, rowCount: rows.length, colCount: maxCols };
+  }
+
+  function findCellCoords(table, targetCell) {
+    const info = buildTableMatrix(table);
+    for (let r = 0; r < info.rowCount; r++) {
+      for (let c = 0; c < info.colCount; c++) {
+        const entry = info.matrix[r] && info.matrix[r][c];
+        if (entry && entry.cell === targetCell) {
+          return {
+            row: entry.row,
+            col: entry.col,
+            rowSpan: entry.rowSpan,
+            colSpan: entry.colSpan,
+            rowCount: info.rowCount,
+            colCount: info.colCount,
+            matrix: info.matrix
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  function getSelectedCellsInTable(table) {
+    const r = getSelectionRange();
+    if (!r) return [];
+    const cells = [];
+    const allCells = table.querySelectorAll('td, th');
+    for (let i = 0; i < allCells.length; i++) {
+      const cell = allCells[i];
+      if (r.intersectsNode(cell)) {
+        cells.push(cell);
+      }
+    }
+    return cells;
+  }
+
+  function notifyState() {
+    const b = bridge();
+    if (!b) return;
+    updateActiveCellVisual();
+    const lc = computeLineAndCol();
+    const sel = window.getSelection();
+    const selectedText = sel ? sel.toString() : '';
+
+    let bold = false, italic = false, underline = false, strike = false;
+    let align = 'left';
+    let fontFamily = 'Fira Code';
+    let fontSizePt = 12;
+
+    try {
+      bold = document.queryCommandState('bold');
+      italic = document.queryCommandState('italic');
+      underline = document.queryCommandState('underline');
+      strike = document.queryCommandState('strikeThrough');
+      if (document.queryCommandState('justifyCenter')) align = 'center';
+      else if (document.queryCommandState('justifyRight')) align = 'right';
+      else if (document.queryCommandState('justifyFull')) align = 'justify';
+      else align = 'left';
+
+      const range = getSelectionRange();
+      let el = range ? range.startContainer : editor;
+      if (el && el.nodeType === 3) el = el.parentElement;
+      if (el && el.nodeType === 1) {
+        const cs = window.getComputedStyle(el);
+        const fam = (cs.fontFamily || 'Fira Code').split(',')[0].replace(/['"]/g, '').trim();
+        if (fam) fontFamily = fam;
+        const px = parseFloat(cs.fontSize);
+        if (!isNaN(px) && px > 0) {
+          fontSizePt = Math.round((px * 0.75) * 2) / 2;
+        }
+      }
+    } catch (e) {}
+
+    const cell = getCurrentCell();
+    const table = cell ? findAncestor(cell, ['TABLE']) : null;
+    let inTable = false, tableRows = 0, tableCols = 0, cellRow = 0, cellCol = 0;
+    let canMerge = false, canSplit = false;
+    let tableBorderPx = 1, tablePaddingPx = 6, tableWidthPct = 100, tableHasHeader = false;
+
+    if (table && cell) {
+      const coords = findCellCoords(table, cell);
+      if (coords) {
+        inTable = true;
+        tableRows = coords.rowCount;
+        tableCols = coords.colCount;
+        cellRow = coords.row;
+        cellCol = coords.col;
+        const selectedCells = getSelectedCellsInTable(table);
+        canMerge = selectedCells.length > 1 || (coords.col + coords.colSpan < coords.colCount);
+        canSplit = coords.rowSpan > 1 || coords.colSpan > 1;
+        const bAttr = parseInt(table.getAttribute('border') || '', 10);
+        const bStyle = parseInt(table.style.borderWidth || '', 10);
+        tableBorderPx = !isNaN(bStyle) ? bStyle : (!isNaN(bAttr) ? bAttr : 1);
+        const padStyle = parseInt(cell.style.paddingTop || cell.style.padding || '', 10);
+        tablePaddingPx = !isNaN(padStyle) ? padStyle : 6;
+        const wStyle = table.style.width || '';
+        if (wStyle.endsWith('%')) {
+          const parsedW = parseInt(wStyle, 10);
+          if (!isNaN(parsedW)) tableWidthPct = parsedW;
+        }
+        tableHasHeader = table.querySelector('thead') !== null ||
+          (table.rows[0] && table.rows[0].cells[0] && table.rows[0].cells[0].tagName === 'TH');
+      }
+    }
+
+    b.onFormatStateChanged(JSON.stringify({
+      line: lc.line,
+      col: lc.col,
+      bold: bold,
+      italic: italic,
+      underline: underline,
+      strikethrough: strike,
+      fontFamily: fontFamily,
+      fontSizePt: fontSizePt,
+      alignment: align,
+      canUndo: historyIndex > 0,
+      canRedo: historyIndex < historyStack.length - 1,
+      selectedText: selectedText.slice(0, 200),
+      inTable: inTable,
+      tableRows: tableRows,
+      tableCols: tableCols,
+      cellRow: cellRow,
+      cellCol: cellCol,
+      canMerge: canMerge,
+      canSplit: canSplit,
+      tableBorderPx: tableBorderPx,
+      tablePaddingPx: tablePaddingPx,
+      tableWidthPct: tableWidthPct,
+      tableHasHeader: tableHasHeader
+    }));
+  }
+
+  function notifyDocumentChanged(isDirty) {
+    if (suppressNotify) return;
+    const b = bridge();
+    if (!b) return;
+    const lc = computeLineAndCol();
+    b.onDocumentChanged(currentTabId, cleanHtmlForExport(), getPlainText(), lc.line, lc.col, !!isDirty);
+    notifyState();
+  }
+
+  function commitMutation() {
+    pushHistory(false);
+    notifyDocumentChanged(true);
+  }
+
+  function createEmptyCell(isHeader, borderPx, paddingPx) {
+    const cell = document.createElement(isHeader ? 'th' : 'td');
+    cell.style.border = borderPx > 0 ? (borderPx + 'px solid ' + DEFAULT_BORDER_COLOR) : 'none';
+    cell.style.padding = paddingPx + 'px';
+    cell.style.textAlign = 'left';
+    cell.innerHTML = '<br>';
+    return cell;
+  }
+
+  function balanceTableColumns(table) {
+    const info = buildTableMatrix(table);
+    if (info.colCount <= 0) return;
+    const pct = (100 / info.colCount).toFixed(2) + '%';
+    const allCells = table.querySelectorAll('td, th');
+    for (let i = 0; i < allCells.length; i++) {
+      const c = allCells[i];
+      const span = Math.max(1, c.colSpan || 1);
+      c.style.width = ((100 / info.colCount) * span).toFixed(2) + '%';
+    }
+  }
+
+  function applyStyleToTable(table, styleName) {
+    const rows = Array.from(table.rows);
+    for (let r = 0; r < rows.length; r++) {
+      const cells = Array.from(rows[r].cells);
+      for (let c = 0; c < cells.length; c++) {
+        const cell = cells[c];
+        // Clear previous style colors
+        if (cell.dataset.ericaStyled === 'header' || cell.dataset.ericaStyled === 'band' ||
+            cell.style.backgroundColor === 'rgb(36, 90, 129)' ||
+            cell.style.backgroundColor === 'rgb(234, 242, 248)') {
+          cell.style.backgroundColor = '';
+          cell.style.color = '';
+          cell.style.fontWeight = '';
+          delete cell.dataset.ericaStyled;
+        }
+        if (styleName === 'Blue header' && r === 0) {
+          cell.style.backgroundColor = BLUE_HEADER_BG;
+          cell.style.color = '#ffffff';
+          cell.style.fontWeight = 'bold';
+          cell.dataset.ericaStyled = 'header';
+        } else if (styleName === 'Banded rows' && r % 2 === 1) {
+          cell.style.backgroundColor = BAND_ROW_BG;
+          cell.style.color = '#202124';
+          cell.dataset.ericaStyled = 'band';
+        }
+      }
+    }
+  }
+
+  function requireTableAndCell() {
+    if (isReadOnly) {
+      if (bridge()) bridge().onInfoMessage('Read-Only', 'Unlock the file before editing.');
+      return null;
+    }
+    const cell = getCurrentCell();
+    const table = cell ? findAncestor(cell, ['TABLE']) : null;
+    if (!table || !cell) {
+      if (bridge()) bridge().onInfoMessage('Table', 'Place the cursor inside a table first.');
+      return null;
+    }
+    return { table: table, cell: cell };
+  }
+
+  // Event listeners
+  editor.addEventListener('input', function() {
+    saveSelection();
+    if (inputTimer) clearTimeout(inputTimer);
+    inputTimer = setTimeout(function() {
+      pushHistory(false);
+    }, 350);
+    notifyDocumentChanged(true);
+  });
+
+  document.addEventListener('selectionchange', function() {
+    saveSelection();
+    notifyState();
+  });
+
+  editor.addEventListener('click', function(e) {
+    saveSelection();
+    notifyState();
+    const anchor = findAncestor(e.target, ['A']);
+    if (anchor && anchor.getAttribute('href')) {
+      e.preventDefault();
+      if (bridge()) {
+        bridge().onLinkClicked(anchor.getAttribute('href'));
+      }
+    }
+  });
+
+  editor.addEventListener('keydown', function(e) {
+    if (isReadOnly) return;
+    if (e.key === 'Tab') {
+      const cell = getCurrentCell();
+      const table = cell ? findAncestor(cell, ['TABLE']) : null;
+      if (table && cell) {
+        if (e.ctrlKey) {
+          e.preventDefault();
+          document.execCommand('insertText', false, '\t');
+          commitMutation();
+          return;
+        }
+        e.preventDefault();
+        const allCells = Array.from(table.querySelectorAll('td, th'));
+        const idx = allCells.indexOf(cell);
+        if (e.shiftKey) {
+          if (idx > 0) placeCursorInNode(allCells[idx - 1]);
+        } else {
+          if (idx + 1 < allCells.length) {
+            placeCursorInNode(allCells[idx + 1]);
+          } else {
+            // Append new row matching ClickableTextBrowser behavior
+            const info = buildTableMatrix(table);
+            const tbody = table.tBodies[0] || table;
+            const tr = document.createElement('tr');
+            const bPx = parseInt(table.style.borderWidth || table.getAttribute('border') || '1', 10);
+            const pPx = parseInt(cell.style.paddingTop || cell.style.padding || '6', 10);
+            for (let c = 0; c < info.colCount; c++) {
+              tr.appendChild(createEmptyCell(false, isNaN(bPx) ? 1 : bPx, isNaN(pPx) ? 6 : pPx));
+            }
+            tbody.appendChild(tr);
+            balanceTableColumns(table);
+            placeCursorInNode(tr.cells[0]);
+            commitMutation();
+          }
+        }
+        notifyState();
+      }
+    }
+  });
+
+  // Public API exposed to Kotlin
+  window.EricaEditor = {
+    loadDocument: function(tabId, bodyHtml, readOnly) {
+      suppressNotify = true;
+      currentTabId = tabId || '';
+      isReadOnly = !!readOnly;
+      editor.contentEditable = isReadOnly ? 'false' : 'true';
+      editor.innerHTML = bodyHtml || '';
+      ensureVisibleTableBorders();
+      lastRange = null;
+      lastCell = null;
+      historyStack = [cleanHtmlForExport()];
+      historyIndex = 0;
+      suppressNotify = false;
+      notifyState();
+    },
+
+    setReadOnly: function(readOnly) {
+      isReadOnly = !!readOnly;
+      editor.contentEditable = isReadOnly ? 'false' : 'true';
+      notifyState();
+    },
+
+    setTheme: function(isDark) {
+      document.body.classList.toggle('light', !isDark);
+    },
+
+    setZoomPercent: function(pct) {
+      zoomPercent = Math.max(60, Math.min(240, pct || 100));
+      editor.style.fontSize = (12 * (zoomPercent / 100)).toFixed(2) + 'pt';
+    },
+
+    flushDocument: function() {
+      const b = bridge();
+      if (!b) return;
+      const lc = computeLineAndCol();
+      b.onDocumentFlushed(currentTabId, cleanHtmlForExport(), getPlainText(), lc.line, lc.col);
+    },
+
+    undo: function() {
+      if (isReadOnly || historyIndex <= 0) return;
+      historyIndex--;
+      suppressNotify = true;
+      editor.innerHTML = historyStack[historyIndex];
+      ensureVisibleTableBorders();
+      suppressNotify = false;
+      notifyDocumentChanged(true);
+    },
+
+    redo: function() {
+      if (isReadOnly || historyIndex >= historyStack.length - 1) return;
+      historyIndex++;
+      suppressNotify = true;
+      editor.innerHTML = historyStack[historyIndex];
+      ensureVisibleTableBorders();
+      suppressNotify = false;
+      notifyDocumentChanged(true);
+    },
+
+    selectAll: function() {
+      editor.focus();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      saveSelection();
+      notifyState();
+    },
+
+    copySelection: function() {
+      restoreSelection();
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
+        if (bridge()) bridge().onInfoMessage('Clipboard', 'Select text to copy first.');
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      const tmp = document.createElement('div');
+      tmp.appendChild(range.cloneContents());
+      if (bridge()) {
+        bridge().onSecureCopyPayload(sel.toString(), tmp.innerHTML, 'Copied. Will auto-clear in 5 mins.');
+      }
+    },
+
+    cutSelection: function() {
+      if (isReadOnly) return;
+      restoreSelection();
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+      const range = sel.getRangeAt(0);
+      const tmp = document.createElement('div');
+      tmp.appendChild(range.cloneContents());
+      const plain = sel.toString();
+      const html = tmp.innerHTML;
+      range.deleteContents();
+      commitMutation();
+      if (bridge()) {
+        bridge().onSecureCopyPayload(plain, html, 'Cut to clipboard. Will auto-clear in 5 mins.');
+      }
+    },
+
+    pastePayload: function(plainText, htmlText) {
+      if (isReadOnly) return;
+      restoreSelection();
+      if (htmlText && htmlText.trim().length > 0) {
+        document.execCommand('insertHTML', false, htmlText);
+      } else if (plainText) {
+        document.execCommand('insertText', false, plainText);
+      }
+      ensureVisibleTableBorders();
+      commitMutation();
+    },
+
+    secureClear: function() {
+      const len = getPlainText().length;
+      if (len > 0) {
+        editor.textContent = '0'.repeat(Math.min(len, 4096));
+      }
+      setTimeout(function() {
+        suppressNotify = true;
+        editor.innerHTML = '';
+        lastRange = null;
+        lastCell = null;
+        historyStack = [''];
+        historyIndex = 0;
+        suppressNotify = false;
+        const b = bridge();
+        if (b) {
+          b.onDocumentChanged(currentTabId, '', '', 1, 1, false);
+        }
+        notifyState();
+      }, 100);
+    },
+
+    toggleBold: function() {
+      if (isReadOnly) return;
+      restoreSelection();
+      document.execCommand('bold', false, null);
+      commitMutation();
+    },
+
+    toggleItalic: function() {
+      if (isReadOnly) return;
+      restoreSelection();
+      document.execCommand('italic', false, null);
+      commitMutation();
+    },
+
+    toggleUnderline: function() {
+      if (isReadOnly) return;
+      restoreSelection();
+      document.execCommand('underline', false, null);
+      commitMutation();
+    },
+
+    toggleStrikethrough: function() {
+      if (isReadOnly) return;
+      restoreSelection();
+      document.execCommand('strikeThrough', false, null);
+      commitMutation();
+    },
+
+    setFontFamily: function(family) {
+      if (isReadOnly || !family) return;
+      restoreSelection();
+      document.execCommand('styleWithCSS', false, true);
+      document.execCommand('fontName', false, family);
+      commitMutation();
+    },
+
+    setFontSizePt: function(pt) {
+      if (isReadOnly) return;
+      const clamped = Math.max(1, Math.min(200, Number(pt) || 12));
+      restoreSelection();
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) return;
+      const range = sel.getRangeAt(0);
+      if (range.collapsed) {
+        const span = document.createElement('span');
+        span.style.fontSize = clamped + 'pt';
+        span.innerHTML = '\u200B';
+        range.insertNode(span);
+        const nr = document.createRange();
+        nr.setStart(span.firstChild, 1);
+        nr.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(nr);
+      } else {
+        document.execCommand('styleWithCSS', false, false);
+        document.execCommand('fontSize', false, '7');
+        const fonts = editor.querySelectorAll('font[size="7"]');
+        for (let i = 0; i < fonts.length; i++) {
+          const span = document.createElement('span');
+          span.style.fontSize = clamped + 'pt';
+          while (fonts[i].firstChild) span.appendChild(fonts[i].firstChild);
+          fonts[i].parentNode.replaceChild(span, fonts[i]);
+        }
+      }
+      saveSelection();
+      commitMutation();
+    },
+
+    setTextColor: function(hex) {
+      if (isReadOnly || !hex) return;
+      restoreSelection();
+      document.execCommand('styleWithCSS', false, true);
+      document.execCommand('foreColor', false, hex);
+      commitMutation();
+    },
+
+    setHighlightColor: function(hex) {
+      if (isReadOnly) return;
+      restoreSelection();
+      document.execCommand('styleWithCSS', false, true);
+      document.execCommand('hiliteColor', false, hex || 'transparent');
+      commitMutation();
+    },
+
+    setAlignment: function(align) {
+      if (isReadOnly) return;
+      restoreSelection();
+      const cmdMap = {
+        left: 'justifyLeft',
+        center: 'justifyCenter',
+        right: 'justifyRight',
+        justify: 'justifyFull'
+      };
+      document.execCommand(cmdMap[align] || 'justifyLeft', false, null);
+      commitMutation();
+    },
+
+    toggleBulletList: function() {
+      if (isReadOnly) return;
+      restoreSelection();
+      document.execCommand('insertUnorderedList', false, null);
+      commitMutation();
+    },
+
+    toggleNumberedList: function() {
+      if (isReadOnly) return;
+      restoreSelection();
+      document.execCommand('insertOrderedList', false, null);
+      commitMutation();
+    },
+
+    insertLink: function(linkText, url) {
+      if (isReadOnly || !linkText || !url) return;
+      restoreSelection();
+      const safeHref = url.replace(/"/g, '&quot;');
+      const safeText = linkText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      document.execCommand('insertHTML', false, '<a href="' + safeHref + '">' + safeText + '</a>&nbsp;');
+      commitMutation();
+    },
+
+    clearFormatting: function() {
+      if (isReadOnly) return;
+      restoreSelection();
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) {
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      document.execCommand('removeFormat', false, null);
+      document.execCommand('unlink', false, null);
+      // Remove inline font-size/color spans inside selection if any remain
+      const spans = editor.querySelectorAll('span[style]');
+      for (let i = 0; i < spans.length; i++) {
+        if (!sel || sel.containsNode(spans[i], true)) {
+          spans[i].removeAttribute('style');
+        }
+      }
+      commitMutation();
+    },
+
+    // --- TABLE COMMANDS (Full parity with erica_tables.py & erica_secure_text_editor.py) ---
+
+    insertTable: function(rows, cols, styleName, hasHeader) {
+      if (isReadOnly) return;
+      const rCount = Math.max(1, Math.min(50, Number(rows) || 3));
+      const cCount = Math.max(1, Math.min(50, Number(cols) || 3));
+      restoreSelection();
+
+      const table = document.createElement('table');
+      table.setAttribute('border', '1');
+      table.style.border = '1px solid ' + DEFAULT_BORDER_COLOR;
+      table.style.borderCollapse = 'separate';
+      table.style.borderSpacing = '0px';
+      table.style.width = '100%';
+
+      const tbody = document.createElement('tbody');
+      for (let r = 0; r < rCount; r++) {
+        const tr = document.createElement('tr');
+        for (let c = 0; c < cCount; c++) {
+          const cell = createEmptyCell(hasHeader && r === 0, 1, 6);
+          cell.style.width = (100 / cCount).toFixed(2) + '%';
+          tr.appendChild(cell);
+        }
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      applyStyleToTable(table, styleName || 'Plain');
+
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        range.insertNode(table);
+        const spacer = document.createElement('p');
+        spacer.innerHTML = '<br>';
+        table.parentNode.insertBefore(spacer, table.nextSibling);
+      } else {
+        editor.appendChild(table);
+        const spacer = document.createElement('p');
+        spacer.innerHTML = '<br>';
+        editor.appendChild(spacer);
+      }
+
+      placeCursorInNode(table.rows[0].cells[0]);
+      commitMutation();
+    },
+
+    insertRowAbove: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const coords = findCellCoords(ctx.table, ctx.cell);
+      if (!coords) return;
+      const refRow = ctx.table.rows[coords.row];
+      const tr = document.createElement('tr');
+      const bPx = parseInt(ctx.table.style.borderWidth || ctx.table.getAttribute('border') || '1', 10);
+      const pPx = parseInt(ctx.cell.style.paddingTop || ctx.cell.style.padding || '6', 10);
+      for (let c = 0; c < coords.colCount; c++) {
+        tr.appendChild(createEmptyCell(false, isNaN(bPx) ? 1 : bPx, isNaN(pPx) ? 6 : pPx));
+      }
+      refRow.parentNode.insertBefore(tr, refRow);
+      balanceTableColumns(ctx.table);
+      placeCursorInNode(tr.cells[Math.min(coords.col, tr.cells.length - 1)]);
+      commitMutation();
+    },
+
+    insertRowBelow: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const coords = findCellCoords(ctx.table, ctx.cell);
+      if (!coords) return;
+      const targetRowIdx = coords.row + coords.rowSpan;
+      const tr = document.createElement('tr');
+      const bPx = parseInt(ctx.table.style.borderWidth || ctx.table.getAttribute('border') || '1', 10);
+      const pPx = parseInt(ctx.cell.style.paddingTop || ctx.cell.style.padding || '6', 10);
+      for (let c = 0; c < coords.colCount; c++) {
+        tr.appendChild(createEmptyCell(false, isNaN(bPx) ? 1 : bPx, isNaN(pPx) ? 6 : pPx));
+      }
+      const refRow = ctx.table.rows[targetRowIdx] || null;
+      const parent = ctx.table.rows[coords.row].parentNode;
+      parent.insertBefore(tr, refRow);
+      balanceTableColumns(ctx.table);
+      placeCursorInNode(tr.cells[Math.min(coords.col, tr.cells.length - 1)]);
+      commitMutation();
+    },
+
+    deleteCurrentRow: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      if (ctx.table.rows.length <= 1) {
+        this.deleteCurrentTable();
+        return;
+      }
+      const coords = findCellCoords(ctx.table, ctx.cell);
+      if (!coords) return;
+      ctx.table.deleteRow(coords.row);
+      const nextRow = ctx.table.rows[Math.min(coords.row, ctx.table.rows.length - 1)];
+      if (nextRow && nextRow.cells[0]) {
+        placeCursorInNode(nextRow.cells[0]);
+      }
+      commitMutation();
+    },
+
+    insertColLeft: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const coords = findCellCoords(ctx.table, ctx.cell);
+      if (!coords) return;
+      const bPx = parseInt(ctx.table.style.borderWidth || ctx.table.getAttribute('border') || '1', 10);
+      const pPx = parseInt(ctx.cell.style.paddingTop || ctx.cell.style.padding || '6', 10);
+      for (let r = 0; r < ctx.table.rows.length; r++) {
+        const row = ctx.table.rows[r];
+        const entry = coords.matrix[r] && coords.matrix[r][coords.col];
+        const newCell = createEmptyCell(row.cells[0] && row.cells[0].tagName === 'TH', isNaN(bPx) ? 1 : bPx, isNaN(pPx) ? 6 : pPx);
+        if (entry && entry.cell && entry.cell.parentNode === row) {
+          row.insertBefore(newCell, entry.cell);
+        } else {
+          row.appendChild(newCell);
+        }
+      }
+      balanceTableColumns(ctx.table);
+      commitMutation();
+    },
+
+    insertColRight: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const coords = findCellCoords(ctx.table, ctx.cell);
+      if (!coords) return;
+      const insertColIdx = coords.col + coords.colSpan;
+      const bPx = parseInt(ctx.table.style.borderWidth || ctx.table.getAttribute('border') || '1', 10);
+      const pPx = parseInt(ctx.cell.style.paddingTop || ctx.cell.style.padding || '6', 10);
+      for (let r = 0; r < ctx.table.rows.length; r++) {
+        const row = ctx.table.rows[r];
+        const entry = coords.matrix[r] && coords.matrix[r][insertColIdx];
+        const newCell = createEmptyCell(row.cells[0] && row.cells[0].tagName === 'TH', isNaN(bPx) ? 1 : bPx, isNaN(pPx) ? 6 : pPx);
+        if (entry && entry.cell && entry.cell.parentNode === row) {
+          row.insertBefore(newCell, entry.cell);
+        } else {
+          row.appendChild(newCell);
+        }
+      }
+      balanceTableColumns(ctx.table);
+      commitMutation();
+    },
+
+    deleteCurrentCol: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const coords = findCellCoords(ctx.table, ctx.cell);
+      if (!coords) return;
+      if (coords.colCount <= 1) {
+        this.deleteCurrentTable();
+        return;
+      }
+      const removed = new Set();
+      for (let r = 0; r < coords.rowCount; r++) {
+        const entry = coords.matrix[r] && coords.matrix[r][coords.col];
+        if (!entry || removed.has(entry.cell)) continue;
+        removed.add(entry.cell);
+        if (entry.colSpan > 1) {
+          entry.cell.colSpan = entry.colSpan - 1;
+        } else if (entry.cell.parentNode) {
+          entry.cell.parentNode.removeChild(entry.cell);
+        }
+      }
+      balanceTableColumns(ctx.table);
+      const firstRow = ctx.table.rows[0];
+      if (firstRow && firstRow.cells.length > 0) {
+        placeCursorInNode(firstRow.cells[Math.min(coords.col, firstRow.cells.length - 1)]);
+      }
+      commitMutation();
+    },
+
+    deleteCurrentTable: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const parent = ctx.table.parentNode;
+      const next = ctx.table.nextSibling;
+      parent.removeChild(ctx.table);
+      lastCell = null;
+      lastRange = null;
+      if (next && editor.contains(next)) {
+        placeCursorInNode(next);
+      }
+      commitMutation();
+    },
+
+    copyCurrentTable: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const clone = ctx.table.cloneNode(true);
+      const marked = clone.querySelectorAll('.erica-active-cell');
+      for (let i = 0; i < marked.length; i++) marked[i].classList.remove('erica-active-cell');
+      if (bridge()) {
+        bridge().onSecureCopyPayload(ctx.table.innerText || '', clone.outerHTML, 'Table copied. Paste it anywhere in the document.');
+      }
+    },
+
+    cutCurrentTable: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const clone = ctx.table.cloneNode(true);
+      const marked = clone.querySelectorAll('.erica-active-cell');
+      for (let i = 0; i < marked.length; i++) marked[i].classList.remove('erica-active-cell');
+      const plain = ctx.table.innerText || '';
+      const html = clone.outerHTML;
+      ctx.table.parentNode.removeChild(ctx.table);
+      lastCell = null;
+      lastRange = null;
+      commitMutation();
+      if (bridge()) {
+        bridge().onSecureCopyPayload(plain, html, 'Table cut. Move the cursor and paste it wherever you want.');
+      }
+    },
+
+    mergeSelectedCells: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      let cells = getSelectedCellsInTable(ctx.table);
+      if (cells.length <= 1) {
+        // Mobile convenience: merge current cell with adjacent cell to its right
+        const coords = findCellCoords(ctx.table, ctx.cell);
+        if (coords && coords.col + coords.colSpan < coords.colCount) {
+          const rightEntry = coords.matrix[coords.row][coords.col + coords.colSpan];
+          if (rightEntry && rightEntry.cell !== ctx.cell && rightEntry.rowSpan === coords.rowSpan) {
+            cells = [ctx.cell, rightEntry.cell];
+          }
+        }
+      }
+      if (cells.length <= 1) {
+        if (bridge()) bridge().onInfoMessage('Table', 'Select adjacent table cells (or place cursor left of a neighbor cell) to merge.');
+        return;
+      }
+      const info = buildTableMatrix(ctx.table);
+      let minR = Infinity, maxR = -1, minC = Infinity, maxC = -1;
+      for (let i = 0; i < cells.length; i++) {
+        const c = findCellCoords(ctx.table, cells[i]);
+        if (!c) continue;
+        minR = Math.min(minR, c.row);
+        maxR = Math.max(maxR, c.row + c.rowSpan - 1);
+        minC = Math.min(minC, c.col);
+        maxC = Math.max(maxC, c.col + c.colSpan - 1);
+      }
+      const primary = info.matrix[minR][minC].cell;
+      const mergedParts = [];
+      const seen = new Set([primary]);
+      if (primary.innerHTML && primary.innerHTML !== '<br>') mergedParts.push(primary.innerHTML);
+      for (let r = minR; r <= maxR; r++) {
+        for (let c = minC; c <= maxC; c++) {
+          const entry = info.matrix[r] && info.matrix[r][c];
+          if (entry && !seen.has(entry.cell)) {
+            seen.add(entry.cell);
+            if (entry.cell.innerHTML && entry.cell.innerHTML !== '<br>') {
+              mergedParts.push(entry.cell.innerHTML);
+            }
+            if (entry.cell.parentNode) entry.cell.parentNode.removeChild(entry.cell);
+          }
+        }
+      }
+      primary.rowSpan = maxR - minR + 1;
+      primary.colSpan = maxC - minC + 1;
+      primary.innerHTML = mergedParts.length ? mergedParts.join(' ') : '<br>';
+      placeCursorInNode(primary);
+      commitMutation();
+    },
+
+    splitCurrentCell: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const coords = findCellCoords(ctx.table, ctx.cell);
+      if (!coords || (coords.rowSpan === 1 && coords.colSpan === 1)) {
+        if (bridge()) bridge().onInfoMessage('Table', 'The current cell is not merged.');
+        return;
+      }
+      const origRs = coords.rowSpan;
+      const origCs = coords.colSpan;
+      const bPx = parseInt(ctx.table.style.borderWidth || ctx.table.getAttribute('border') || '1', 10);
+      const pPx = parseInt(ctx.cell.style.paddingTop || ctx.cell.style.padding || '6', 10);
+      ctx.cell.rowSpan = 1;
+      ctx.cell.colSpan = 1;
+      for (let r = coords.row; r < coords.row + origRs; r++) {
+        const row = ctx.table.rows[r];
+        const needed = (r === coords.row) ? (origCs - 1) : origCs;
+        let refNode = (r === coords.row) ? ctx.cell.nextSibling : null;
+        if (r > coords.row) {
+          const afterEntry = coords.matrix[r] && coords.matrix[r][coords.col + origCs];
+          if (afterEntry && afterEntry.cell && afterEntry.cell.parentNode === row) {
+            refNode = afterEntry.cell;
+          }
+        }
+        for (let k = 0; k < needed; k++) {
+          row.insertBefore(createEmptyCell(false, isNaN(bPx) ? 1 : bPx, isNaN(pPx) ? 6 : pPx), refNode);
+        }
+      }
+      balanceTableColumns(ctx.table);
+      placeCursorInNode(ctx.cell);
+      commitMutation();
+    },
+
+    alignCurrentCell: function(align) {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      ctx.cell.style.textAlign = align || 'left';
+      commitMutation();
+    },
+
+    resizeCurrentColumn: function(widthPx) {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const w = Math.max(40, Math.min(800, Number(widthPx) || 140));
+      const coords = findCellCoords(ctx.table, ctx.cell);
+      if (!coords) return;
+      const seen = new Set();
+      for (let r = 0; r < coords.rowCount; r++) {
+        const entry = coords.matrix[r] && coords.matrix[r][coords.col];
+        if (entry && !seen.has(entry.cell)) {
+          seen.add(entry.cell);
+          entry.cell.style.width = w + 'px';
+        }
+      }
+      commitMutation();
+    },
+
+    resizeCurrentRow: function(heightPx) {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const h = Math.max(18, Math.min(300, Number(heightPx) || 28));
+      const coords = findCellCoords(ctx.table, ctx.cell);
+      if (!coords) return;
+      const row = ctx.table.rows[coords.row];
+      if (row) {
+        row.style.height = h + 'px';
+        for (let i = 0; i < row.cells.length; i++) {
+          row.cells[i].style.height = h + 'px';
+        }
+      }
+      commitMutation();
+    },
+
+    resizeCurrentCellPadding: function(paddingPx) {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const p = Math.max(0, Math.min(40, Number(paddingPx) || 6));
+      ctx.cell.style.padding = p + 'px';
+      commitMutation();
+    },
+
+    setCurrentCellBackground: function(hex) {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      ctx.cell.style.backgroundColor = hex || '';
+      delete ctx.cell.dataset.ericaStyled;
+      commitMutation();
+    },
+
+    setCurrentRowBackground: function(hex) {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const coords = findCellCoords(ctx.table, ctx.cell);
+      if (!coords) return;
+      const row = ctx.table.rows[coords.row];
+      if (row) {
+        for (let i = 0; i < row.cells.length; i++) {
+          row.cells[i].style.backgroundColor = hex || '';
+          delete row.cells[i].dataset.ericaStyled;
+        }
+      }
+      commitMutation();
+    },
+
+    applyTableStyle: function(styleName) {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      applyStyleToTable(ctx.table, styleName);
+      commitMutation();
+    },
+
+    fitTableWidth: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      ctx.table.style.width = '100%';
+      commitMutation();
+    },
+
+    equalTableColumns: function() {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      balanceTableColumns(ctx.table);
+      commitMutation();
+    },
+
+    setTableProperties: function(borderPx, paddingPx, widthPct, hasHeader) {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const b = Math.max(0, Math.min(5, Number(borderPx)));
+      const p = Math.max(0, Math.min(20, Number(paddingPx)));
+      const w = Math.max(20, Math.min(100, Number(widthPct)));
+      ctx.table.setAttribute('border', String(b));
+      ctx.table.style.border = b > 0 ? (b + 'px solid ' + DEFAULT_BORDER_COLOR) : 'none';
+      ctx.table.style.width = w + '%';
+      const allCells = ctx.table.querySelectorAll('td, th');
+      for (let i = 0; i < allCells.length; i++) {
+        allCells[i].style.border = b > 0 ? (b + 'px solid ' + DEFAULT_BORDER_COLOR) : 'none';
+        allCells[i].style.padding = p + 'px';
+      }
+      if (ctx.table.rows.length > 0) {
+        const firstRow = ctx.table.rows[0];
+        const targetTag = hasHeader ? 'TH' : 'TD';
+        for (let i = 0; i < firstRow.cells.length; i++) {
+          const oldCell = firstRow.cells[i];
+          if (oldCell.tagName !== targetTag) {
+            const replacement = document.createElement(targetTag.toLowerCase());
+            replacement.style.cssText = oldCell.style.cssText;
+            replacement.colSpan = oldCell.colSpan;
+            replacement.rowSpan = oldCell.rowSpan;
+            replacement.innerHTML = oldCell.innerHTML;
+            if (oldCell === ctx.cell) lastCell = replacement;
+            firstRow.replaceChild(replacement, oldCell);
+          }
+        }
+      }
+      commitMutation();
+    },
+
+    selectTablePart: function(kind) {
+      const ctx = requireTableAndCell();
+      if (!ctx) return;
+      const coords = findCellCoords(ctx.table, ctx.cell);
+      if (!coords) return;
+      const sel = window.getSelection();
+      const range = document.createRange();
+      if (kind === 'Table') {
+        range.selectNode(ctx.table);
+      } else if (kind === 'Row') {
+        range.selectNodeContents(ctx.table.rows[coords.row]);
+      } else if (kind === 'Column') {
+        const firstEntry = coords.matrix[0] && coords.matrix[0][coords.col];
+        const lastEntry = coords.matrix[coords.rowCount - 1] && coords.matrix[coords.rowCount - 1][coords.col];
+        if (firstEntry && lastEntry) {
+          range.setStartBefore(firstEntry.cell);
+          range.setEndAfter(lastEntry.cell);
+        }
+      }
+      sel.removeAllRanges();
+      sel.addRange(range);
+      saveSelection();
+      notifyState();
+    }
+  };
+
+  if (bridge()) {
+    bridge().onEditorReady();
+  }
+})();
+</script>
+</body>
+</html>
