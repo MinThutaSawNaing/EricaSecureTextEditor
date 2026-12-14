@@ -1,0 +1,184 @@
+name: Build and Release Android APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "android/**"
+      - "native/erica_storage/**"
+      - ".github/workflows/android-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: "26.3.11579264"
+      ANDROID_API: "26"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Rust and Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            native/erica_storage/target/
+          key: ${{ runner.os }}-cargo-android-${{ hashFiles('native/erica_storage/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-android-
+
+      - name: Ensure Android NDK is installed
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ ! -d "$SDK_ROOT/ndk/$NDK_VERSION" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+          fi
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Cross-compile Rust erica_storage for Android ABIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export AR="$TOOLCHAIN/llvm-ar"
+
+          build_abi() {
+            local target="$1"
+            local abi="$2"
+            local clang_target="$3"
+            local env_upper
+            env_upper="$(echo "$target" | tr '[:lower:]-' '[:upper:]_')"
+
+            echo "Building erica_storage for $target ($abi)..."
+            export "CARGO_TARGET_${env_upper}_LINKER=$TOOLCHAIN/clang"
+            export "CARGO_TARGET_${env_upper}_RUSTFLAGS=-C link-arg=--target=${clang_target}"
+
+            cargo build \
+              --manifest-path native/erica_storage/Cargo.toml \
+              --release \
+              --locked \
+              --target "$target"
+
+            mkdir -p "android/app/src/main/jniLibs/$abi"
+            cp "native/erica_storage/target/$target/release/liberica_storage.so" \
+              "android/app/src/main/jniLibs/$abi/liberica_storage.so"
+          }
+
+          build_abi "aarch64-linux-android"   "arm64-v8a"   "aarch64-linux-android${ANDROID_API}"
+          build_abi "x86_64-linux-android"    "x86_64"      "x86_64-linux-android${ANDROID_API}"
+          build_abi "armv7-linux-androideabi" "armeabi-v7a" "armv7a-linux-androideabi${ANDROID_API}"
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Run unit tests and build Android APK
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Prepare versioned APK and checksum
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_NAME=$(grep -Eo 'versionName\s*=\s*"[^"]+"' android/app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)"/\1/')
+          if [ -z "$VERSION_NAME" ]; then
+            VERSION_NAME="0.0.0-android"
+          fi
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG="android-v${VERSION_NAME}"
+          APK_NAME="EricaSecureTextEditor-${VERSION_NAME}.apk"
+
+          mkdir -p dist-android
+          cp android/app/build/outputs/apk/debug/app-debug.apk "dist-android/${APK_NAME}"
+          (cd dist-android && sha256sum "${APK_NAME}" > SHA256SUMS-android.txt)
+
+          echo "version=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EricaSecureTextEditor-${{ steps.meta.outputs.version }}
+          path: |
+            dist-android/${{ steps.meta.outputs.apk_name }}
+            dist-android/SHA256SUMS-android.txt
+
+      - name: Delete old Android releases and publish new APK release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          NEW_TAG="${{ steps.meta.outputs.tag }}"
+          APK_NAME="${{ steps.meta.outputs.apk_name }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}"
+
+          # Auto-detect and delete any previous android-* GitHub Releases and their tags
+          OLD_TAGS=$(gh release list --limit 100 --json tagName --jq '.[] | select(.tagName | startswith("android-")) | .tagName')
+          for old_tag in $OLD_TAGS; do
+            echo "Deleting previous Android release: $old_tag"
+            gh release delete "$old_tag" --yes --cleanup-tag || true
+          done
+
+          # Clean up stale git tag if it exists without a release
+          if git ls-remote --tags origin "refs/tags/${NEW_TAG}" | grep -q "${NEW_TAG}"; then
+            git push origin ":refs/tags/${NEW_TAG}" || true
+          fi
+
+          # Publish the new Android release with downloadable APK and SHA-256 checksum
+          cat > dist-android/RELEASE_NOTES.md <<EOF
+          Automated Android APK build from commit \`${SHORT_SHA}\` on \`main\`.
+
+          ### Downloads
+          - **\`${APK_NAME}\`** — Universal Android APK (\`arm64-v8a\`, \`x86_64\`, \`armeabi-v7a\`) with Rust \`erica_storage\` native crypto.
+          - **\`SHA256SUMS-android.txt\`** — SHA-256 checksum for verification.
+
+          > Previous \`android-*\` releases are automatically removed when a new build is published.
+          EOF
+          sed -i 's/^          //' dist-android/RELEASE_NOTES.md
+
+          gh release create "$NEW_TAG" \
+            "dist-android/${APK_NAME}" \
+            "dist-android/SHA256SUMS-android.txt" \
+            --title "Erica Secure Text Editor Android ${VERSION}" \
+            --notes-file dist-android/RELEASE_NOTES.md

@@ -1,0 +1,9 @@
+local.properties
+.gradle/
+.idea/
+*.iml
+app/build/
+app/src/main/jniLibs/
+build/
+captures/
+.cxx/

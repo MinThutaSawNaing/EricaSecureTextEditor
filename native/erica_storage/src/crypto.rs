@@ -58,7 +58,14 @@ fn random_fill(out: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn random_fill(out: &mut [u8]) -> Result<()> {
+    use std::io::Read;
+    let mut file = std::fs::File::open("/dev/urandom").map_err(|_| SYSTEM)?;
+    file.read_exact(out).map_err(|_| SYSTEM)
+}
+
+#[cfg(not(any(windows, unix)))]
 fn random_fill(_: &mut [u8]) -> Result<()> {
     Err(SYSTEM)
 }

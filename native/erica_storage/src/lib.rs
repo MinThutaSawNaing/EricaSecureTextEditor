@@ -6,6 +6,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 mod crypto;
 mod organization;
+#[cfg(target_os = "android")]
+mod android_jni;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INTERNAL_ERROR: u32 = 1359;
