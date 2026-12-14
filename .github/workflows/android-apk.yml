@@ -55,11 +55,22 @@ jobs:
       - name: Ensure Android NDK is installed
         shell: bash
         run: |
+          set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          if [ ! -d "$SDK_ROOT/ndk/$NDK_VERSION" ]; then
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+            NDK_DIR="$ANDROID_NDK_LATEST_HOME"
+          elif [ -d "$SDK_ROOT/ndk/$NDK_VERSION" ]; then
+            NDK_DIR="$SDK_ROOT/ndk/$NDK_VERSION"
+          elif [ -d "$SDK_ROOT/ndk" ] && [ -n "$(ls -A "$SDK_ROOT/ndk")" ]; then
+            NDK_DIR="$SDK_ROOT/ndk/$(ls "$SDK_ROOT/ndk" | sort -V | tail -n1)"
+          else
+            set +o pipefail
             yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+            set -o pipefail
+            NDK_DIR="$SDK_ROOT/ndk/$NDK_VERSION"
           fi
-          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "Using Android NDK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
 
       - name: Cross-compile Rust erica_storage for Android ABIs
         shell: bash
